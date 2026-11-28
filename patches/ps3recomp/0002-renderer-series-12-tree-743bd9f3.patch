@@ -1,0 +1,3138 @@
+From 69658a0f5d7ea9414796f59e22a3207e9fa67101 Mon Sep 17 00:00:00 2001
+From: integration <integration@local>
+Date: Sat, 28 Nov 2026 12:49:34 +0000
+Subject: [PATCH 02/15] renderer series 12 (tree 743bd9f3)
+
+---
+ include/ps3emu/ps3_ftrace.h                |   6 +
+ libs/video/cellGcmSys.c                    |   9 +-
+ libs/video/rsx_commands.c                  |  11 +
+ libs/video/rsx_commands.h                  |  17 +
+ libs/video/rsx_d3d12_backend.c             | 713 +++++++++++++++++++--
+ libs/video/rsx_vertex_fetch.c              |   2 +-
+ libs/video/tests/test_d3d12_cb_wc.c        |  98 +++
+ libs/video/tests/test_d3d12_compile_log.c  |  85 +++
+ libs/video/tests/test_d3d12_drop_logs.c    | 110 ++++
+ libs/video/tests/test_d3d12_gpu_marks.c    | 104 +++
+ libs/video/tests/test_d3d12_offrt_kind.c   | 152 +++++
+ libs/video/tests/test_d3d12_shader_cache.c |  98 +++
+ libs/video/tests/test_d3d12_texslot_drop.c |  80 +++
+ libs/video/tests/test_d3d12_vb_capacity.c  |  96 +++
+ libs/video/tests/test_d3d12_vtx_wc.c       | 103 +++
+ libs/video/tests/test_d3d12_wb_log.c       |  57 ++
+ libs/video/tests/test_vertex_data_base.c   |  77 +++
+ tools/ftrace_report.py                     |  34 +-
+ tools/test_d3d12_cb_wc.py                  |  48 ++
+ tools/test_d3d12_compile_log.py            |  49 ++
+ tools/test_d3d12_drop_logs.py              |  48 ++
+ tools/test_d3d12_gpu_marks.py              |  48 ++
+ tools/test_d3d12_offrt_kind.py             |  49 ++
+ tools/test_d3d12_shader_cache.py           |  48 ++
+ tools/test_d3d12_texslot_drop.py           |  48 ++
+ tools/test_d3d12_vb_capacity.py            |  48 ++
+ tools/test_d3d12_vtx_wc.py                 |  48 ++
+ tools/test_d3d12_wb_log.py                 |  49 ++
+ tools/test_vertex_data_base.py             |  48 ++
+ 29 files changed, 2308 insertions(+), 75 deletions(-)
+ create mode 100644 libs/video/tests/test_d3d12_cb_wc.c
+ create mode 100644 libs/video/tests/test_d3d12_compile_log.c
+ create mode 100644 libs/video/tests/test_d3d12_drop_logs.c
+ create mode 100644 libs/video/tests/test_d3d12_gpu_marks.c
+ create mode 100644 libs/video/tests/test_d3d12_offrt_kind.c
+ create mode 100644 libs/video/tests/test_d3d12_shader_cache.c
+ create mode 100644 libs/video/tests/test_d3d12_texslot_drop.c
+ create mode 100644 libs/video/tests/test_d3d12_vb_capacity.c
+ create mode 100644 libs/video/tests/test_d3d12_vtx_wc.c
+ create mode 100644 libs/video/tests/test_d3d12_wb_log.c
+ create mode 100644 libs/video/tests/test_vertex_data_base.c
+ create mode 100644 tools/test_d3d12_cb_wc.py
+ create mode 100644 tools/test_d3d12_compile_log.py
+ create mode 100644 tools/test_d3d12_drop_logs.py
+ create mode 100644 tools/test_d3d12_gpu_marks.py
+ create mode 100644 tools/test_d3d12_offrt_kind.py
+ create mode 100644 tools/test_d3d12_shader_cache.py
+ create mode 100644 tools/test_d3d12_texslot_drop.py
+ create mode 100644 tools/test_d3d12_vb_capacity.py
+ create mode 100644 tools/test_d3d12_vtx_wc.py
+ create mode 100644 tools/test_d3d12_wb_log.py
+ create mode 100644 tools/test_vertex_data_base.py
+
+diff --git a/include/ps3emu/ps3_ftrace.h b/include/ps3emu/ps3_ftrace.h
+index b975293..c843e2f 100644
+--- a/include/ps3emu/ps3_ftrace.h
++++ b/include/ps3emu/ps3_ftrace.h
+@@ -58,6 +58,12 @@ enum ps3_ft_kind {
+                               * complete; who = render passes, a = depth resolves | colour copies << 16,
+                               * b = 1 present / 0 flush */
+     PS3_FT_HLE         = 15, /* who = PPU tid, a = NID, b = guest lr: an HLE import call */
++    PS3_FT_DRAIN_LOCK  = 16,  /* FIFO lock acquisition; DRAIN now measures the walk under the lock */
++    PS3_FT_D3D_FENCE   = 17,  /* who = render serial, a = 1 pre-render / 2 frame-advance, b = fence value low32 */
++    PS3_FT_D3D_PRESENT = 18,  /* who = render serial, a = buffer, b = HRESULT */
++    PS3_FT_D3D_FRAME   = 19,  /* instant: who = render serial, a = guest flip-request count, b = buffer */
++    PS3_FT_D3D_RENDER  = 20,  /* 9200: a whole render_frame; who = render serial, a = draws, b = 1 presents / 0 offscreen batch */
++    PS3_FT_D3D_EXEC    = 21,  /* 9200: ExecuteCommandLists of the frame's list; who = render serial */
+ };
+ 
+ /* selectany (a COMDAT "any": one definition kept, every object sees the same
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 8ff5cf8..1f6f0a2 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2335,15 +2335,18 @@ void cellGcm_rsx_process_fifo(void)
+     g_gcm_drain_tid = GetCurrentThreadId();
+     const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
+     AcquireSRWLockExclusive(&s_gcm_fifo_lock);
++    const uint64_t ft_locked = ft_t0 ? ps3_ft_now() : 0;
+     gcm_report_clock* rc = gcm_report_clock_get();
+     if (rc->scale < 1.0) gcm_report_clock_drain_begin(rc, get_timestamp_ns());
+     gcm_rsx_process_fifo_unlocked();
+     if (rc->scale < 1.0) gcm_report_clock_drain_end(rc, get_timestamp_ns());
++    const uint64_t ft_walk_end = ft_t0 ? ps3_ft_now() : 0;
+     ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
+     if (ft_t0) {
+-        const uint64_t t1 = ps3_ft_now();
+-        if (t1 - ft_t0 >= ps3_ft_min_ns())
+-            ps3_ft_span(PS3_FT_DRAIN, 0, s_ft_sema_t0 ? 1u : 0u, 0, ft_t0, t1);
++        if (ft_locked - ft_t0 >= ps3_ft_min_ns())
++            ps3_ft_span(PS3_FT_DRAIN_LOCK, 0, 0, 0, ft_t0, ft_locked);
++        if (ft_walk_end - ft_locked >= ps3_ft_min_ns())
++            ps3_ft_span(PS3_FT_DRAIN, 0, s_ft_sema_t0 ? 1u : 0u, 0, ft_locked, ft_walk_end);
+     }
+     if (s_flip_pacing != 0) gcm_flip_adaptive_poll();
+ }
+diff --git a/libs/video/rsx_commands.c b/libs/video/rsx_commands.c
+index 40cc036..82402d2 100644
+--- a/libs/video/rsx_commands.c
++++ b/libs/video/rsx_commands.c
+@@ -954,6 +954,17 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
+         state->vertex_attrib_input_mask = data;
+         return 0;
+     }
++    /* 0068: the vertex data base offset and base index (cellGcmSetVertexDataBase). They were dropped: every vertex array was
++     * read at its own offset. [VTXBASE] prints the first 16 non-zero writes and every 10000th, with the running count. */
++    if (method == NV4097_SET_VERTEX_DATA_BASE_OFFSET || method == NV4097_SET_VERTEX_DATA_BASE_INDEX) {
++        const int is_index = method == NV4097_SET_VERTEX_DATA_BASE_INDEX;
++        if (is_index) state->vertex_data_base_index = data; else state->vertex_data_base_offset = data;
++        state->vertex_dirty = 1;
++        static unsigned s_vtxbase_nonzero;
++        if (data && (++s_vtxbase_nonzero <= 16u || (s_vtxbase_nonzero % 10000u) == 0))
++            fprintf(stderr, "[VTXBASE] #%u %s = 0x%08X%c", s_vtxbase_nonzero, is_index ? "base index" : "base offset", data, 10);
++        return 0;
++    }
+     if (method == NV4097_SET_TRANSFORM_BRANCH_BITS) {
+         state->transform_branch_bits = data;
+         return 0;
+diff --git a/libs/video/rsx_commands.h b/libs/video/rsx_commands.h
+index 8130da9..f3580d1 100644
+--- a/libs/video/rsx_commands.h
++++ b/libs/video/rsx_commands.h
+@@ -168,6 +168,8 @@ extern "C" {
+ #define NV4097_SET_TRANSFORM_CONSTANT_DWORDS    32
+ #define NV4097_INVALIDATE_L2                    0x00001FD8
+ #define NV4097_SET_VERTEX_ATTRIB_INPUT_MASK     0x00001FF0
++#define NV4097_SET_VERTEX_DATA_BASE_OFFSET      0x00001738   /* 0068 */
++#define NV4097_SET_VERTEX_DATA_BASE_INDEX       0x0000173C   /* 0068 */
+ #define NV4097_SET_TRANSFORM_BRANCH_BITS        0x00001FF8
+ #define RSX_MAX_VERTEX_CONSTANTS                512
+ 
+@@ -411,8 +413,23 @@ typedef struct rsx_state {
+     int stencil_dirty;
+     int texture_dirty;
+     int vertex_dirty;
++    u32 vertex_data_base_offset;   /* 0068: SET_VERTEX_DATA_BASE_OFFSET, added to every array offset (mod 2^28) */
++    u32 vertex_data_base_index;    /* 0068: SET_VERTEX_DATA_BASE_INDEX, added to every index of an indexed draw (20 bits) */
+ } rsx_state;
+ 
++/* 0068: an array's offset within its location (bit 31 of the OFFSET register already stripped) with the base offset applied:
++ * (base + offset) mod 2^28, as the draw engine does (rsx_dsp_resolve_vertex_offset). Unchanged when the base is 0. */
++static inline u32 rsx_vtx_array_offset(const rsx_state* st, u32 offset31)
++{
++    return st->vertex_data_base_offset ? ((st->vertex_data_base_offset + offset31) & 0x0FFFFFFFu) : offset31;
++}
++/* 0068: an index of an indexed draw with the base index applied, in the 20-bit vertex-index domain (rsx_dsp_resolve_vertex_index).
++ * Unchanged when the base is 0. Apply after the primitive-restart compare, which sees the raw index. */
++static inline u32 rsx_vtx_index(const rsx_state* st, u32 raw)
++{
++    return st->vertex_data_base_index ? ((raw + st->vertex_data_base_index) & 0x000FFFFFu) : raw;
++}
++
+ /* ---------------------------------------------------------------------------
+  * RSX Command Processor API
+  * -----------------------------------------------------------------------*/
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index b87469d..b1f2beb 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -55,6 +55,7 @@
+ #include <d3dcompiler.h>
+ #include "rsx_d3d12_device.h"
+ #include "rsx_d3d12_dred.h"
++#include "ps3emu/ps3_ftrace.h"   /* 9200: after the WIN32_LEAN_AND_MEAN windows.h above */
+ 
+ /* Link libraries */
+ #pragma comment(lib, "d3d12.lib")
+@@ -66,8 +67,25 @@
+  * -----------------------------------------------------------------------*/
+ 
+ #define FRAME_COUNT         2   /* double buffering */
+-#define MAX_VERTICES    393216  /* per-frame vertex buffer (dbgfont submits
+-                                 * ~7.5k verts/frame; leave generous headroom) */
++/* 0066: the per-frame vertex buffers hold MAX_VERTICES vertices (the VP buffer 256 bytes each, x2 parity). It was a fixed 393216,
++ * and Warhawk's Training scene already writes about 325k a frame (VTX_STATS, runs 157/158): a second view overflows it, and every
++ * upload after the buffer is full is cut or dropped without a trace -- the HUD, drawn last, vanishes in both views (run 140
++ * t204 onward). Now read once at start-up: RSX_VP_MAX_VERTICES=<n> (65536..4194304), default 1048576 (a 512 MB VP buffer); if
++ * that allocation fails the old 393216 is used. Cuts are counted per frame and reported ([VBFULL], vb_full_frame_report). */
++#define MAX_VERTICES_FALLBACK 393216u
++static u32 s_vp_max_vertices;
++static u32 vp_max_vertices(void)
++{
++    if (!s_vp_max_vertices) {
++        const char* e = getenv("RSX_VP_MAX_VERTICES");
++        unsigned long v = (e && *e) ? strtoul(e, NULL, 0) : 1048576ul;
++        if (v < 65536ul) v = 65536ul;
++        if (v > 4194304ul) v = 4194304ul;
++        s_vp_max_vertices = (u32)v;
++    }
++    return s_vp_max_vertices;
++}
++#define MAX_VERTICES (vp_max_vertices())
+ #define VP_MAX_INDICES  (1u << 21)  /* per-frame index buffer of indexed VP draws, x2 parity */
+ #define MAX_DRAWS         2048  /* per-frame draw records. Sized from the
+                                  * measured worst case (~1841, FRAME_BUDGET);
+@@ -433,6 +451,17 @@ static int depth_tex_on(void)
+ }
+ /* base = the texture format byte with the LN and UN flags stripped (& 0x9F) */
+ static int tex_is_depth_fmt(u32 base) { return depth_tex_on() && (base == 0x90u || base == 0x92u); }
++/* 0061: the float depth copy has its own offscreen slot (OFFRT_DEPTHF). RSX_DEPTH_COPY_SLOT=0 restores the shared slot per
++ * offset (the 0060 behaviour: the slot is recreated whenever the colour target and the depth copy at one offset differ). */
++enum { OFFRT_COLOR = 0, OFFRT_DEPTHF = 1 };
++static int offrt_kinds_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("RSX_DEPTH_COPY_SLOT"); on = (e && e[0] == '0') ? 0 : 1; }
++    return on;
++}
++/* The slot kind a texture bind of a depth surface reads: the float copy for a depth format, the guest-bytes image otherwise. */
++static int off_rt_kind_for_tex(u32 fmt_byte) { return tex_is_depth_fmt(fmt_byte & 0x9Fu) ? OFFRT_DEPTHF : OFFRT_COLOR; }
+ static rsx_prim_stream s_ps;          /* the stream in progress, across the batches of one BEGIN/END */
+ static u32 s_rs_cuts_pending;         /* markers seen by the draw being recorded (for the capture manifest) */
+ static u32 s_rs_indexed_call;         /* the draw being recorded is an indexed one */
+@@ -540,7 +569,16 @@ typedef struct {
+     u32                   dxgi;        /* DXGI_FORMAT of the resource */
+     D3D12_RESOURCE_STATES st;          /* tracked resource state */
+     int                   used;        /* referenced this frame */
++    int                   kind;        /* OFFRT_COLOR or OFFRT_DEPTHF (0061) */
++    int                   conv_ds;     /* OffDS whose depth this copy holds (-1: none yet) */
++    u32                   conv_gen;    /* that OffDS's gen when it was copied */
+ } OffRT;
++/* 0061: an offscreen slot is keyed by guest offset AND kind. OFFRT_COLOR is the guest-bytes image at the offset: the colour
++ * target, and the A8R8G8B8 view of a depth surface (they alias the same memory on the RSX, as before). OFFRT_DEPTHF is the
++ * R32_FLOAT copy a depth-format texture (DEPTH24_D8, DEPTH16; 0060) reads. With one slot per offset a shadow map that is also
++ * the colour target of its own pass (Warhawk 0x0E5D0000, 0x0E9D0000: 1024x1024) flipped between R8G8B8A8 (prepass loop 1) and
++ * R32_FLOAT (loop 2) twice per batch: two resource + upload-buffer creations, a 4 MB CPU conversion each, the colour draws
++ * replayed into the R32_FLOAT resource (ID 613), and in the 0060 tree the open command list's copy freed (ID 921). */
+ #define MAX_OFF_RTS  128 /* titles with bloom pyramids and cubemap RTT passes allocate 20+ surfaces */
+ #define MAX_RETIRED_D3D_RESOURCES 512
+ 
+@@ -819,6 +857,39 @@ static D3D12State s_d3d;
+ char g_rsx_title_base[128] = "ps3recomp";
+ static u32 s_dbg_last_draws = 0;
+ static u64 s_req_verts = 0, s_req_draws = 0, s_drop_draws = 0;
++/* 0066: uploads cut short because the VP vertex buffer was full, this frame and in all. */
++static u32 s_vbcut_draws, s_vbcut_first_fp, s_vbcut_frames, s_vbcut_logged;
++static u64 s_vbcut_lost, s_vbcut_total_draws;
++static void vb_cut_note(const rsx_state* st, u32 want, u32 got)
++{
++    if (got >= want) return;
++    if (!s_vbcut_draws) s_vbcut_first_fp = st ? st->shader_program : 0;
++    s_vbcut_draws++; s_vbcut_total_draws++;
++    s_vbcut_lost += want - got;
++}
++/* Called once per replayed batch: one line for a batch whose recording ran out of vertex buffer (first 8, then every 300th). */
++static u32 s_vbpeak, s_vbpeak_batches;
++static void vb_full_frame_report(void)
++{
++    /* the vertex-buffer use of the batch being replayed (256 bytes per VP vertex) and, every 600 batches, its peak: the
++     * capacity is measured, not inferred */
++    const u32 used = (u32)(s_d3d.vp_vb_offset / 256u);
++    if (used > s_vbpeak) s_vbpeak = used;
++    if (++s_vbpeak_batches >= 600u) {
++        fprintf(stderr, "[VBPEAK] last 600 batches: peak %u of %u vertices (%.0f%%)%c", s_vbpeak, MAX_VERTICES,
++                100.0 * (double)s_vbpeak / (double)MAX_VERTICES, 10);
++        s_vbpeak = 0; s_vbpeak_batches = 0;
++    }
++    if (!s_vbcut_draws) return;
++    s_vbcut_frames++;
++    if (s_vbcut_frames <= 8u || (s_vbcut_frames % 300u) == 0) {
++        s_vbcut_logged++;
++        fprintf(stderr, "[VBFULL] batch #%u with a full vertex buffer (%u vertices): %u draws cut or dropped, %llu vertices lost, "
++                "first fp 0x%08X (RSX_VP_MAX_VERTICES raises the size)%c", s_vbcut_frames, MAX_VERTICES, s_vbcut_draws,
++                (unsigned long long)s_vbcut_lost, s_vbcut_first_fp, 10);
++    }
++    s_vbcut_draws = 0; s_vbcut_lost = 0;
++}
+ /* Raw bind offset of the duck's texture, identified by CONTENT (duck.tga is
+  * overwhelmingly yellow, avg 243,191,23). VRAM offsets move between runs, so a
+  * hard-coded offset in a filter silently matches nothing and the run looks like
+@@ -1339,8 +1410,99 @@ static void iq_report_at_exit(void)
+     fflush(stderr);
+ }
+ 
++/* 9201 (diagnostic): GPU breadcrumbs. RSX_D3D12_MARKERS=1 writes, with ID3D12GraphicsCommandList2::WriteBufferImmediate into a
++ * persistently mapped readback buffer, the batch serial and op index before every replayed draw and depth copy (MARKER_IN: the GPU
++ * has started everything before it) and after it (MARKER_OUT: the GPU has finished everything before it). When the device is
++ * removed (report_removed_device: a failed pipeline creation or Present) "[GPU-MARK]" lines say which op of which batch the GPU
++ * had started and which it had finished, and describe the ops in between (fragment program, colour target and format, depth
++ * surface, vertex count, indexed). DRED gives nothing on WARP (runs 120/121/132: no breadcrumb nodes, fault VA 0); these marks
++ * need no driver support (Microsoft's WriteBufferImmediate spec: a CPU-accessible buffer in COPY_DEST, MARKER_OUT not written
++ * past a faulting command). Off: one branch per draw. Op codes: 0..2047 a draw record, 0x8000|ds a depth copy, 0xFFFF the batch
++ * end. */
++typedef struct { u32 fp, rt_off, rt_fmt, zeta, verts, flags; } GpuMarkOp;   /* flags: 1 indexed, 2 no colour, 4 clear */
++static int s_marks_on = -1;
++static ID3D12Resource* s_marks_buf;
++static volatile u32* s_marks_cpu;                 /* [0] serial started, [1] op started, [2] serial finished, [3] op finished */
++static D3D12_GPU_VIRTUAL_ADDRESS s_marks_va;
++static ID3D12GraphicsCommandList2* s_marks_cl2;
++static u32 s_marks_serial;
++static GpuMarkOp s_marks_ops[2][MAX_DRAWS];
++static volatile LONG s_marks_reported;
++static int gpu_marks_enabled(void)
++{
++    if (s_marks_on < 0) { const char* e = getenv("RSX_D3D12_MARKERS"); s_marks_on = (e && e[0] && e[0] != '0') ? 1 : 0; }
++    return s_marks_on;
++}
++/* 1 when the marks can be written into the frame's command list (created on first use). */
++static int gpu_marks_ready(void)
++{
++    if (!gpu_marks_enabled()) return 0;
++    if (s_marks_cl2) return 1;
++    if (s_marks_on == 2 || !s_d3d.device || !s_d3d.cmd_list) return 0;
++    s_marks_on = 2;   /* one attempt; back to 1 on success */
++    D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_READBACK;
++    D3D12_RESOURCE_DESC rd = {0};
++    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = 256; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
++    rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++    void* mp = NULL; D3D12_RANGE rr = {0, 256};
++    if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &rd,
++            D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&s_marks_buf)) || !s_marks_buf ||
++        FAILED(s_marks_buf->lpVtbl->Map(s_marks_buf, 0, &rr, &mp)) || !mp ||
++        FAILED(s_d3d.cmd_list->lpVtbl->QueryInterface(s_d3d.cmd_list, &IID_ID3D12GraphicsCommandList2, (void**)&s_marks_cl2)) ||
++        !s_marks_cl2) {
++        fprintf(stderr, "[GPU-MARK] unavailable: readback buffer or ID3D12GraphicsCommandList2 missing%c", 10);
++        s_marks_cl2 = NULL;
++        return 0;
++    }
++    s_marks_cpu = (volatile u32*)mp;
++    s_marks_cpu[0] = s_marks_cpu[1] = s_marks_cpu[2] = s_marks_cpu[3] = 0xFFFFFFFFu;
++    s_marks_va = s_marks_buf->lpVtbl->GetGPUVirtualAddress(s_marks_buf);
++    s_marks_on = 1;
++    fprintf(stderr, "[GPU-MARK] on: serial and op written before (MARKER_IN) and after (MARKER_OUT) every replayed draw%c", 10);
++    return 1;
++}
++static void gpu_mark(int out, u32 op)
++{
++    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER pr[2];
++    D3D12_WRITEBUFFERIMMEDIATE_MODE md[2];
++    const D3D12_GPU_VIRTUAL_ADDRESS base = s_marks_va + (out ? 8u : 0u);
++    pr[0].Dest = base;     pr[0].Value = s_marks_serial;
++    pr[1].Dest = base + 4; pr[1].Value = op;
++    md[0] = md[1] = out ? D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT : D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN;
++    s_marks_cl2->lpVtbl->WriteBufferImmediate(s_marks_cl2, 2, pr, md);
++}
++/* Describe one op of a batch still in the history (the current serial and the one before). */
++static void gpu_mark_describe(const char* what, u32 serial, u32 op)
++{
++    if (serial == 0xFFFFFFFFu) { fprintf(stderr, "[GPU-MARK] %s: nothing yet%c", what, 10); return; }
++    if (op == 0xFFFFu) { fprintf(stderr, "[GPU-MARK] %s: batch %u, its end marker%c", what, serial, 10); return; }
++    if (op & 0x8000u) { fprintf(stderr, "[GPU-MARK] %s: batch %u, the depth copy of depth slot %u%c", what, serial, op & 0x7FFFu, 10); return; }
++    if (op >= MAX_DRAWS || (serial != s_marks_serial && serial + 1u != s_marks_serial)) {
++        fprintf(stderr, "[GPU-MARK] %s: batch %u op %u (no longer in the history)%c", what, serial, op, 10); return;
++    }
++    const GpuMarkOp* m = &s_marks_ops[serial & 1u][op];
++    fprintf(stderr, "[GPU-MARK] %s: batch %u draw %u: fp 0x%08X target 0x%08X fmt 0x%02X depth 0x%08X verts %u%s%s%s%c", what,
++            serial, op, m->fp, m->rt_off, m->rt_fmt, m->zeta, m->verts, (m->flags & 1u) ? " indexed" : "",
++            (m->flags & 2u) ? " no-colour" : "", (m->flags & 4u) ? " clear" : "", 10);
++}
++static void gpu_marks_report(const char* where)
++{
++    if (s_marks_on != 1 || !s_marks_cpu || InterlockedCompareExchange(&s_marks_reported, 1, 0) != 0) return;
++    const u32 ss = s_marks_cpu[0], so = s_marks_cpu[1], fs = s_marks_cpu[2], fo = s_marks_cpu[3];
++    fprintf(stderr, "[GPU-MARK] device removed (%s, CPU recording batch %u): GPU started batch %u op 0x%X, finished batch %u op 0x%X%c",
++            where, s_marks_serial, ss, so, fs, fo, 10);
++    gpu_mark_describe("last finished", fs, fo);
++    gpu_mark_describe("last started", ss, so);
++    /* the draws started after the last finished one, in the same batch (at most 8) */
++    if (ss == fs && so < MAX_DRAWS && fo < MAX_DRAWS && so > fo + 1u) {
++        u32 n = 0;
++        for (u32 d = fo + 1u; d < so && n < 8; d++, n++) gpu_mark_describe("in flight", ss, d);
++    }
++}
+ static void report_removed_device(const char* where, HRESULT hr)
+ {
++    if (FAILED(hr) && s_d3d.device && FAILED(s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device)))
++        gpu_marks_report(where);   /* 9201 */
+     if (!s_dred_enabled || SUCCEEDED(hr) || !s_d3d.device) return;
+     const HRESULT reason = s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
+     if (SUCCEEDED(reason) || InterlockedCompareExchange(&s_dred_reported, 1, 0) != 0) return;
+@@ -2095,9 +2257,19 @@ static int init_d3d12(u32 width, u32 height)
+          * MAX_VERTICES * 256 * 2 bytes and grows fast. */
+         fprintf(stderr, "[VPVB] per-frame vertex buffer: %llu MB (%u verts, x2 parity)%c",
+                 (unsigned long long)(bd.Width >> 20), (unsigned)MAX_VERTICES, 10);
+-        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
++        HRESULT vb_hr = s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
++                D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
++                &IID_ID3D12Resource, (void**)&s_d3d.vp_vb);
++        if (FAILED(vb_hr) && MAX_VERTICES > MAX_VERTICES_FALLBACK) {   /* 0066: the old size rather than nothing */
++            fprintf(stderr, "[VPVB] %u vertices failed (0x%08lX), falling back to %u%c", MAX_VERTICES, (unsigned long)vb_hr,
++                    MAX_VERTICES_FALLBACK, 10);
++            s_vp_max_vertices = MAX_VERTICES_FALLBACK;
++            bd.Width = (u64)MAX_VERTICES * 256 * 2;
++            vb_hr = s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
+                 D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+-                &IID_ID3D12Resource, (void**)&s_d3d.vp_vb)))
++                &IID_ID3D12Resource, (void**)&s_d3d.vp_vb);
++        }
++        if (SUCCEEDED(vb_hr))
+             s_d3d.vp_vb->lpVtbl->Map(s_d3d.vp_vb, 0, &nr, &s_d3d.vp_vb_mapped);
+         else
+             fprintf(stderr, "[VPVB] ALLOCATION FAILED -- no VP geometry will render%c", 10);
+@@ -2141,6 +2313,12 @@ static int init_d3d12(u32 width, u32 height)
+  * Frame sync helpers
+  * -----------------------------------------------------------------------*/
+ 
++/* One serial for each rendered batch. The frame event retains the guest flip
++ * count at render start, including batches rendered on a clear boundary.
++ * Zero tags waits that happen outside a rendered batch. */
++static volatile unsigned s_ft_next_render_serial;
++static __declspec(thread) unsigned s_ft_render_serial;
++
+ typedef struct { const char* what; u64 want; } D3DFenceWaitCtx;
+ static int d3d_fw_wait_2s(void* c) {
+     (void)c;
+@@ -2174,6 +2352,7 @@ static void wait_for_gpu(void)
+     s_d3d.cmd_queue->lpVtbl->Signal(s_d3d.cmd_queue, s_d3d.fence, s_d3d.fence_values[fi]);
+ 
+     if (s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) < s_d3d.fence_values[fi]) {
++        const uint64_t ft_wait_start = PS3_FT_ON() ? ps3_ft_now() : 0;
+         s_d3d.fence->lpVtbl->SetEventOnCompletion(
+             s_d3d.fence, s_d3d.fence_values[fi], s_d3d.fence_event);
+         /* Wait for as long as the device is alive. Callers reset the command allocator, rewrite the upload rings and
+@@ -2185,6 +2364,8 @@ static void wait_for_gpu(void)
+          * FIFO drain and the fence publication). A removed device is logged and carried on headless; every 2 s on a
+          * live device a STUCK line says what is being waited for. */
+         fence_wait_alive("wait_for_gpu", s_d3d.fence_values[fi]);
++        if (ft_wait_start) ps3_ft_span(PS3_FT_D3D_FENCE, s_ft_render_serial, 1,
++                                       (u32)s_d3d.fence_values[fi], ft_wait_start, ps3_ft_now());
+     }
+ }
+ 
+@@ -2196,10 +2377,13 @@ static void move_to_next_frame(void)
+     s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
+ 
+     if (s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) < s_d3d.fence_values[s_d3d.frame_index]) {
++        const uint64_t ft_wait_start = PS3_FT_ON() ? ps3_ft_now() : 0;
+         s_d3d.fence->lpVtbl->SetEventOnCompletion(
+             s_d3d.fence, s_d3d.fence_values[s_d3d.frame_index], s_d3d.fence_event);
+         /* This frame's allocator and rings are reset next: wait while the device is alive (see wait_for_gpu). */
+         fence_wait_alive("move_to_next_frame", s_d3d.fence_values[s_d3d.frame_index]);
++        if (ft_wait_start) ps3_ft_span(PS3_FT_D3D_FENCE, s_ft_render_serial, 2,
++                                       (u32)s_d3d.fence_values[s_d3d.frame_index], ft_wait_start, ps3_ft_now());
+     }
+ 
+     s_d3d.fence_values[s_d3d.frame_index] = current_fence + 1;
+@@ -3268,8 +3452,9 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
+                 (unsigned long long)s_d3d.frame_count, ndraws, s_d3d.width, s_d3d.height);
+         for (int i = 0; i < MAX_OFF_RTS; i++)
+             if (s_d3d.off_rt[i].res && s_d3d.off_rt[i].used)
+-                fprintf(mf, "offrt[%d] off=0x%08X %ux%u dxgi=%u\n", i, s_d3d.off_rt[i].off,
+-                        s_d3d.off_rt[i].w, s_d3d.off_rt[i].h, s_d3d.off_rt[i].dxgi);
++                fprintf(mf, "offrt[%d] off=0x%08X %ux%u dxgi=%u%s\n", i, s_d3d.off_rt[i].off,
++                        s_d3d.off_rt[i].w, s_d3d.off_rt[i].h, s_d3d.off_rt[i].dxgi,
++                        s_d3d.off_rt[i].kind == OFFRT_DEPTHF ? " depth-copy" : "");
+         fprintf(mf, "capture: ops=%s full=%d  note: a vertex-program draw feeds a disabled vertex attribute array from the constant "
+                     "'current attribute' register (rsx_fetch_attrib); opaque white is only what the fixed-function fallback reads\n",
+                 s_cap.ops_on ? getenv("RSX_CAP_OPS") : "-", s_cap.full);
+@@ -3321,7 +3506,7 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
+     for (int i = 0; i < MAX_OFF_RTS; i++) {
+         OffRT* r = &s_d3d.off_rt[i];
+         if (!r->res || !r->used) continue;
+-        snprintf(path, sizeof path, "%s/rt_%08X.bmp", dir, r->off);
++        snprintf(path, sizeof path, "%s/rt_%08X%s.bmp", dir, r->off, r->kind == OFFRT_DEPTHF ? "_zf" : "");
+         cap_readback_write(r->res, r->w, r->h, r->dxgi, r->st, fi, path);
+     }
+     printf("[RSXCAP] frame %llu -> %s (%u ops)\n",
+@@ -3330,6 +3515,181 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
+ 
+ /* Decompile the captured RSX vertex program to HLSL and build the VP PSO
+  * (decompiled VS + atlas alpha-test PS). One-shot per program. */
++/* 9203 (diagnostic, default on): the guest programs are decompiled to HLSL and compiled with D3DCompile, and a fragment program's
++ * pipeline created, on the thread that replays the frame (render_frame, under the walker / vblank ticker) the first time a draw
++ * needs them; nothing else runs meanwhile (upstream ps3recomp PR #555 / #584 measured 0.4-0.8 s per vertex program on another
++ * game). Each compile and guest pipeline creation is timed: one taking RSX_COMPILE_LOG_MS or longer (default 20; 0 = every one;
++ * a negative value = no lines) prints "[COMPILE] <kind> prog 0x... <ms> ms t=<ms, the [flip] clock> (#n, <total> ms in all)",
++ * at most 400 lines, so a run shows whether a stall or a flash frame sits on a compile. PERF=1 lines end in
++ * "| compile N x M ms" (the last 20 render_frames). */
++static double cmp_now_ms(void)
++{
++    LARGE_INTEGER f, c;
++    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
++    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
++}
++static u32 s_cmp_n, s_cmp_logged, s_perf_cmp_n;
++static double s_cmp_total_ms, s_perf_cmp_ms;
++static int cmp_log_min_ms(void)
++{
++    static int v = -1000;
++    if (v == -1000) { const char* e = getenv("RSX_COMPILE_LOG_MS"); v = (e && *e) ? atoi(e) : 20; }
++    return v;
++}
++static int s_shc_last_hit;   /* 0065: set by guest_compile (the shader cache, below) */
++static void compile_note(const char* kind, u32 prog, double t0_ms)
++{
++    const double ms = cmp_now_ms() - t0_ms;
++    if (s_shc_last_hit && (!strcmp(kind, "vs") || !strcmp(kind, "fs") || !strcmp(kind, "vs fallback"))) return;   /* 0065 */
++    s_cmp_n++; s_cmp_total_ms += ms; s_perf_cmp_n++; s_perf_cmp_ms += ms;
++    const int min_ms = cmp_log_min_ms();
++    if (min_ms < 0 || ms < (double)min_ms || s_cmp_logged >= 400) return;
++    s_cmp_logged++;
++    extern unsigned long long ps3_ms_now(void);
++    fprintf(stderr, "[COMPILE] %s prog 0x%08X %.1f ms t=%llu (#%u, %.0f ms in all)%c", kind, prog, ms, ps3_ms_now(), s_cmp_n,
++            s_cmp_total_ms, 10);
++}
++/* 0065: compiled guest shaders on disk (D3D12_SHADER_CACHE=<file>; unset or "0": off, nothing changes). The decompiled HLSL of
++ * a guest vertex or fragment program is compiled with D3DCompile on the frame's thread the first time a draw needs it (9203 logs
++ * how long); with the cache, every compiled program is appended to the file under two 64-bit hashes of its source and target
++ * plus the source length, and a later run reads the file at its first guest compile and skips D3DCompile for every program it
++ * has seen. A program compiled again in the same run (a fragment program is compiled once per pipeline key) also comes from
++ * memory. Records: "WHSHC001", then per program u64 key1, u64 key2, u32 source length, u32 blob size, u32 CRC-32 of the blob,
++ * the blob (DXBC). A record that is short, oversized (> 4 MB), fails its CRC or does not start with "DXBC" ends the read, and the
++ * file is written again from the records read before it. After ps3recomp PR #555 (MIT; the same idea and call sites).
++ * PERF=1 lines end in "| shader cache H hits". */
++typedef struct { u64 k1, k2; u32 srclen; ID3DBlob* blob; } ShcEntry;
++static ShcEntry* s_shc;                 /* open addressing, s_shc_cap slots (a power of two), at most half full */
++static u32 s_shc_cap, s_shc_n, s_shc_hits, s_shc_compiled, s_perf_shc_hits;
++static FILE* s_shc_file;
++static int s_shc_on = -1;               /* -1 = not opened yet */
++static int s_shc_last_hit;              /* the last guest_compile came from the cache (9203 does not count it as a compile) */
++static SRWLOCK s_shc_lock = SRWLOCK_INIT;
++static const char s_shc_magic[8] = { 'W', 'H', 'S', 'H', 'C', '0', '0', '1' };
++
++static void shc_keys(const char* src, size_t len, const char* target, u64* k1, u64* k2)
++{
++    u64 a = 1469598103934665603ull, b = 0x9E3779B97F4A7C15ull;     /* FNV-1a 64, and a second multiplicative mix */
++    for (size_t i = 0; i < len; i++) {
++        a ^= (u8)src[i]; a *= 1099511628211ull;
++        b = (b ^ (u8)src[i]) * 0xFF51AFD7ED558CCDull; b ^= b >> 29;
++    }
++    for (const char* t = target; *t; t++) { a ^= (u8)*t; a *= 1099511628211ull; b = (b ^ (u8)*t) * 0xC4CEB9FE1A85EC53ull; }
++    *k1 = a; *k2 = b ^ (b >> 31);
++}
++static u32 shc_crc32(const void* data, size_t n)
++{
++    static u32 table[256]; static int init;
++    if (!init) { for (u32 i = 0; i < 256; i++) { u32 c = i; for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1; table[i] = c; } init = 1; }
++    u32 c = 0xFFFFFFFFu; const u8* p = (const u8*)data;
++    for (size_t i = 0; i < n; i++) c = table[(c ^ p[i]) & 0xFFu] ^ (c >> 8);
++    return c ^ 0xFFFFFFFFu;
++}
++static ShcEntry* shc_slot(u64 k1, u64 k2, u32 srclen)
++{
++    u32 i = (u32)(k1 ^ (k1 >> 32)) & (s_shc_cap - 1);
++    while (s_shc[i].blob && !(s_shc[i].k1 == k1 && s_shc[i].k2 == k2 && s_shc[i].srclen == srclen)) i = (i + 1) & (s_shc_cap - 1);
++    return &s_shc[i];
++}
++/* Takes over the caller's reference to blob. 1 = stored, 0 = dropped (already there, or no memory). */
++static int shc_put(u64 k1, u64 k2, u32 srclen, ID3DBlob* blob)
++{
++    if ((s_shc_n + 1) * 2 > s_shc_cap) {
++        const u32 old_cap = s_shc_cap; ShcEntry* old = s_shc;
++        const u32 cap = old_cap ? old_cap * 2 : 1024;
++        ShcEntry* t = (ShcEntry*)calloc(cap, sizeof *t);
++        if (!t) { blob->lpVtbl->Release(blob); return 0; }
++        s_shc = t; s_shc_cap = cap;
++        for (u32 i = 0; i < old_cap; i++) if (old[i].blob) *shc_slot(old[i].k1, old[i].k2, old[i].srclen) = old[i];
++        free(old);
++    }
++    ShcEntry* e = shc_slot(k1, k2, srclen);
++    if (e->blob) { blob->lpVtbl->Release(blob); return 0; }
++    e->k1 = k1; e->k2 = k2; e->srclen = srclen; e->blob = blob; s_shc_n++;
++    return 1;
++}
++static void shc_write(FILE* f, const ShcEntry* e)
++{
++    const u32 size = (u32)e->blob->lpVtbl->GetBufferSize(e->blob);
++    const void* data = e->blob->lpVtbl->GetBufferPointer(e->blob);
++    const u32 hdr[3] = { e->srclen, size, shc_crc32(data, size) };
++    fwrite(&e->k1, 8, 1, f); fwrite(&e->k2, 8, 1, f); fwrite(hdr, 4, 3, f); fwrite(data, 1, size, f);
++}
++static void shc_open(void)
++{
++    const char* path = getenv("D3D12_SHADER_CACHE");
++    s_shc_on = (path && *path && strcmp(path, "0") != 0) ? 1 : 0;
++    if (!s_shc_on) return;
++    u32 loaded = 0; int clean = 0;
++    FILE* f = fopen(path, "rb");
++    if (f) {
++        char magic[8];
++        if (fread(magic, 1, 8, f) == 8 && !memcmp(magic, s_shc_magic, 8)) {
++            for (;;) {
++                u64 k1, k2; u32 hdr[3]; ID3DBlob* b = NULL;
++                if (fread(&k1, 8, 1, f) != 1) { clean = feof(f) != 0; break; }
++                if (fread(&k2, 8, 1, f) != 1 || fread(hdr, 4, 3, f) != 3 || hdr[1] < 4u || hdr[1] > (4u << 20)) break;
++                if (FAILED(D3DCreateBlob(hdr[1], &b)) || !b) break;
++                u8* bp = (u8*)b->lpVtbl->GetBufferPointer(b);
++                if (fread(bp, 1, hdr[1], f) != hdr[1] || shc_crc32(bp, hdr[1]) != hdr[2] || memcmp(bp, "DXBC", 4) != 0) {
++                    b->lpVtbl->Release(b); break;
++                }
++                loaded += (u32)shc_put(k1, k2, hdr[0], b);
++            }
++        }
++        fclose(f);
++    }
++    if (clean) s_shc_file = fopen(path, "ab");
++    else {                                    /* new, foreign or damaged: write it again from what was read */
++        s_shc_file = fopen(path, "wb");
++        if (s_shc_file) {
++            fwrite(s_shc_magic, 1, 8, s_shc_file);
++            for (u32 i = 0; i < s_shc_cap; i++) if (s_shc[i].blob) shc_write(s_shc_file, &s_shc[i]);
++            fflush(s_shc_file);
++        }
++    }
++    printf("[d3d12] shader cache %s: %u programs read%s%s%c", path, loaded, clean ? "" : (f ? " (file rewritten)" : " (new file)"),
++           s_shc_file ? "" : " (cannot write it)", 10);
++}
++/* Close the file and drop the table (shutdown; the host test reopens it as a new run). */
++static void shc_close(void)
++{
++    AcquireSRWLockExclusive(&s_shc_lock);
++    if (s_shc_file) { fclose(s_shc_file); s_shc_file = NULL; }
++    for (u32 i = 0; i < s_shc_cap; i++) if (s_shc[i].blob) s_shc[i].blob->lpVtbl->Release(s_shc[i].blob);
++    free(s_shc); s_shc = NULL; s_shc_cap = s_shc_n = 0; s_shc_on = -1;
++    ReleaseSRWLockExclusive(&s_shc_lock);
++}
++/* D3DCompile (entry "main", flags 0 as before) for a guest program, through the cache. */
++static HRESULT guest_compile(const char* src, size_t len, const char* name, const char* target, ID3DBlob** out, ID3DBlob** err)
++{
++    *out = NULL; if (err) *err = NULL;
++    s_shc_last_hit = 0;
++    u64 k1 = 0, k2 = 0;
++    AcquireSRWLockExclusive(&s_shc_lock);
++    if (s_shc_on < 0) shc_open();
++    if (s_shc_on) {
++        shc_keys(src, len, target, &k1, &k2);
++        ShcEntry* e = s_shc_cap ? shc_slot(k1, k2, (u32)len) : NULL;
++        if (e && e->blob) {
++            e->blob->lpVtbl->AddRef(e->blob);
++            *out = e->blob;
++            s_shc_hits++; s_perf_shc_hits++; s_shc_last_hit = 1;
++            ReleaseSRWLockExclusive(&s_shc_lock);
++            return S_OK;
++        }
++    }
++    ReleaseSRWLockExclusive(&s_shc_lock);
++    const HRESULT hr = D3DCompile(src, len, name, NULL, NULL, "main", target, 0, 0, out, err);
++    AcquireSRWLockExclusive(&s_shc_lock);
++    s_shc_compiled++;
++    if (s_shc_on && SUCCEEDED(hr) && *out) {
++        (*out)->lpVtbl->AddRef(*out);
++        if (shc_put(k1, k2, (u32)len, *out) && s_shc_file) { shc_write(s_shc_file, shc_slot(k1, k2, (u32)len)); fflush(s_shc_file); }
++    }
++    ReleaseSRWLockExclusive(&s_shc_lock);
++    return hr;
++}
+ static void compile_vp(void)
+ {
+     extern int rsx_vp_decompile(const uint8_t*, u32, char*, u32);
+@@ -3368,7 +3728,9 @@ static void compile_vp(void)
+         "  if (cov <= 0.5) discard; return float4(i.col0.rgb, 1); }\n";
+ 
+     ID3DBlob *vb=NULL,*pb=NULL,*e=NULL;
+-    HRESULT hr = D3DCompile(hlsl, strlen(hlsl), "vp", NULL, NULL, "main", "vs_5_0", 0, 0, &vb, &e);
++    const double cmp_t0 = cmp_now_ms();   /* 9203 */
++    HRESULT hr = guest_compile(hlsl, strlen(hlsl), "vp", "vs_5_0", &vb, &e);   /* 0065: through the disk cache */
++    compile_note("vs fallback", st ? st->vp_ucode_bytes : 0u, cmp_t0);
+     if (FAILED(hr)) { printf("[VP] VS compile FAIL: %s\n", e?(const char*)e->lpVtbl->GetBufferPointer(e):"?"); if(e)e->lpVtbl->Release(e); s_d3d.vp_compiled_bytes=st->vp_ucode_bytes; return; }
+     hr = D3DCompile(ps, sizeof(ps)-1, "vpps", NULL, NULL, "main", "ps_5_0", 0, 0, &pb, &e);
+     if (FAILED(hr)) { printf("[VP] PS compile FAIL: %s\n", e?(const char*)e->lpVtbl->GetBufferPointer(e):"?"); if(e)e->lpVtbl->Release(e); if(vb)vb->lpVtbl->Release(vb); s_d3d.vp_compiled_bytes=st->vp_ucode_bytes; return; }
+@@ -3689,8 +4051,9 @@ static int vp_get_vs(const rsx_state* st)
+         }
+     }
+     ID3DBlob* vb = NULL; ID3DBlob* e = NULL;
+-    HRESULT hr = D3DCompile(hlsl, strlen(hlsl), "guest_vp2", NULL, NULL,
+-                            "main", "vs_5_0", 0, 0, &vb, &e);
++    const double cmp_t0 = cmp_now_ms();   /* 9203 */
++    HRESULT hr = guest_compile(hlsl, strlen(hlsl), "guest_vp2", "vs_5_0", &vb, &e);   /* 0065: through the disk cache */
++    compile_note("vs", hash, cmp_t0);
+     if (e) e->lpVtbl->Release(e);
+     if (FAILED(hr) || !vb) {
+         static int _e=0; if (PS3_LOG_FIRST(_e, 4)) printf("[VP] per-draw VS compile FAIL (hash=0x%08X)\n", hash);
+@@ -4410,8 +4773,9 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+         if (rp) memcpy(rp, "return float4(1,0,1,1)", 23);
+     }
+     ID3DBlob* pb = NULL; ID3DBlob* e = NULL;
+-    HRESULT hr = D3DCompile(hlsl, strlen(hlsl), "guest_fp", NULL, NULL,
+-                            "main", "ps_5_0", 0, 0, &pb, &e);
++    double cmp_t0 = cmp_now_ms();   /* 9203 */
++    HRESULT hr = guest_compile(hlsl, strlen(hlsl), "guest_fp", "ps_5_0", &pb, &e);   /* 0065: through the disk cache */
++    compile_note("fs", fp_addr, cmp_t0);
+     if (FAILED(hr) || !pb) {
+         static int _e2=0; if (PS3_LOG_FIRST(_e2, 16))
+             printf("[FP] PS compile FAIL (fp=0x%08X): %s\n", fp_addr,
+@@ -4513,8 +4877,10 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+     pd.SampleDesc.Count = 1;
+ 
+     ID3D12PipelineState* pso = NULL;
++    cmp_t0 = cmp_now_ms();   /* 9203 */
+     hr = s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
+         s_d3d.device, &pd, &IID_ID3D12PipelineState, (void**)&pso);
++    compile_note("pipeline", fp_addr, cmp_t0);
+     pb->lpVtbl->Release(pb);
+     if (FAILED(hr)) {
+         report_removed_device("CreateGraphicsPipelineState", hr);
+@@ -4784,7 +5150,14 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+     /* A stale cache entry (slot >= 0) re-uses its own slot; otherwise take a
+      * free one. Without this the stale path fell through to freeslot and either
+      * duplicated the texture into a second slot or bailed when none was free. */
+-    if (slot < 0 && freeslot < 0) return -1;      /* out of slots this frame */
++    if (slot < 0 && freeslot < 0) {      /* out of slots this frame */
++        /* 0067: log the drop (the draw samples a null view: a textured HUD element or surface disappears). */
++        static u32 s_texslot_drops;
++        if (++s_texslot_drops <= 16u || (s_texslot_drops % 1000u) == 0)
++            fprintf(stderr, "[TEXSLOT] drop #%u: all %d texture slots are bound this frame; texture 0x%08X %ux%u fmt 0x%02X gets a null view%c",
++                    s_texslot_drops, VP_TEX_SLOTS, off, w, h, fmt, 10);
++        return -1;
++    }
+     /* TEX_SRCDBG=<N>: is the guest memory this slot uploads FROM actually
+      * populated? An empty source and a broken sampler both render flat. */
+     { static int cap = -1, n = 0;
+@@ -5395,9 +5768,12 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
+     int uses_c03 = (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n)
+                        ? s_d3d.vp_vs[vs_idx].uses_c03 : s_d3d.vp_uses_c03;
+     float* c = (float*)dst;
++    /* 0064: test the constants where the memcpy above took them from. dst is the mapped constant ring (an UPLOAD heap,
++     * write-combined): reading c[] back right after writing it was an uncached read on every recorded draw. */
++    const float* c_src = &st->vertex_constants[0][0];
+     int all_zero = 1;
+     for (int _i = 0; _i < 16; _i++) {
+-        if (c[_i] != 0.0f) { all_zero = 0; break; }
++        if (c_src[_i] != 0.0f) { all_zero = 0; break; }
+     }
+     int garbage = (all_zero && uses_c03);
+     /* VP_NOFIXPROJ=1 disables projection fallback override */
+@@ -5406,7 +5782,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
+     if (garbage || env_on("VP_FIXPROJ", &s_env_vp_fixproj)) {
+         { static int _fb = 0; if (PS3_LOG_FIRST(_fb, 6))
+             printf("[VPFB] fallback proj on draw slot %u (c00=%g vs_idx=%d)\n",
+-                   slot, c[0], vs_idx); }
++                   slot, c_src[0], vs_idx); }
+         for (int _i = 0; _i < 16; _i++) c[_i] = 0.0f;
+         c[0]=1.358f; c[5]=2.414f; c[11]=1.0f;
+         c[10]=1.0f/99.0f; c[14]=-1.0f/99.0f;
+@@ -5526,14 +5902,102 @@ static DXGI_FORMAT rsx_surface_dxgi(u32 fmt)
+     }
+ }
+ 
+-static int off_rt_find(u32 off)
++/* The live slot for (off, kind); the kind is ignored under RSX_DEPTH_COPY_SLOT=0 (one slot per offset, as in 0060). */
++static int off_rt_find_kind(u32 off, int kind)
+ {
+     if (!off) return -1;
++    const int by_kind = offrt_kinds_on();
++    for (int i = 0; i < MAX_OFF_RTS; i++)
++        if (s_d3d.off_rt[i].res && s_d3d.off_rt[i].off == off && (!by_kind || s_d3d.off_rt[i].kind == kind)) return i;
++    return -1;
++}
++/* The guest-bytes image at off: colour targets, render-to-texture sampling, write-back, composites. */
++static int off_rt_find(u32 off) { return off_rt_find_kind(off, OFFRT_COLOR); }
++
++/* 0062: the renderer logs what it drops (shipping-acceptance.md: the six-slot depth pool fell back without a trace).
++ * [DSDROP] pool: off_ds_get found all MAX_OFF_DS depth slots bound this frame; the surface gets no slot, its passes draw
++ *   against the shared depth buffer and a depth texture of it reads nothing. First 8, then every 1000th; the slot offsets.
++ * [DSDROP] draw: a draw that tests, writes or stencils depth on a surface without a slot (drawn against the shared buffer).
++ * [DSDROP] texture: a depth-format texture (DEPTH24_D8/DEPTH16) whose surface has no slot: a null view, every lookup 0
++ *   (a shadow lookup reads full shadow). First 16 of each, then every 5000th.
++ * [RTDROP]: off_rt_get found every MAX_OFF_RTS colour slot in use this frame; draws to that target are lost. */
++static u32 s_dsdrop_pool, s_dsdrop_draw, s_dsdrop_tex, s_rtdrop_pool;
++static int drop_log_due(u32 n, u32 first, u32 every) { return n <= first || (n % every) == 0; }
++static void ds_drop_note_pool(u32 off, u32 w, u32 h)
++{
++    if (!drop_log_due(++s_dsdrop_pool, 8, 1000)) return;
++    fprintf(stderr, "[DSDROP] pool #%u: depth surface 0x%08X %ux%u gets no slot, all %d were bound this frame:", s_dsdrop_pool,
++            off, w, h, MAX_OFF_DS);
++    for (int i = 0; i < MAX_OFF_DS; i++) fprintf(stderr, " 0x%08X", s_d3d.off_ds[i].off);
++    fprintf(stderr, "; its passes use the shared depth buffer%c", 10);
++}
++/* Does a draw against the shared buffer instead of its own depth surface lose anything? (depth test, depth write, stencil) */
++static int ds_drop_draw_matters(u64 zs_key) { return (zs_key & (1u | 2u | (1u << 5))) != 0; }
++static void ds_drop_note_draw(u32 d, u32 fp, u32 rt_off, u32 zeta_off, u64 zs_key)
++{
++    if (!ds_drop_draw_matters(zs_key)) return;
++    if (!drop_log_due(++s_dsdrop_draw, 16, 5000)) return;
++    fprintf(stderr, "[DSDROP] draw #%u: draw %u fp 0x%08X target 0x%08X: depth surface 0x%08X has no slot, drawn against the "
++            "shared depth buffer (depth test %u write %u stencil %u)%c", s_dsdrop_draw, d, fp, rt_off, zeta_off,
++            (unsigned)(zs_key & 1u), (unsigned)((zs_key >> 1) & 1u), (unsigned)((zs_key >> 5) & 1u), 10);
++}
++static void ds_drop_note_tex(u32 d, int unit, u32 raw, u32 fmt, u32 fp)
++{
++    if (!drop_log_due(++s_dsdrop_tex, 16, 5000)) return;
++    fprintf(stderr, "[DSDROP] texture #%u: draw %u fp 0x%08X unit %d reads depth texture 0x%08X (fmt 0x%02X) with no depth surface "
++            "kept at that offset: null view, lookups read 0%c", s_dsdrop_tex, d, fp, unit, raw, fmt, 10);
++}
++static void rt_drop_note_pool(u32 off, u32 w, u32 h, int kind)
++{
++    if (!drop_log_due(++s_rtdrop_pool, 8, 1000)) return;
++    fprintf(stderr, "[RTDROP] #%u: target 0x%08X %ux%u (%s) gets no slot, all %d are in use this frame%c", s_rtdrop_pool, off, w, h,
++            kind == OFFRT_DEPTHF ? "depth copy" : "colour", MAX_OFF_RTS, 10);
++}
++
++/* Which slot off_rt_get uses for (off, kind) and whether its resource can stay: *reuse = 1 when the slot already holds this
++ * size and format. Otherwise the slot is (re)created: the existing one for (off, kind), else a free one, else one not used
++ * this frame. -1: every slot is in use this frame. Reads only the slot table (no device), so the host test drives it. */
++static int off_rt_choose(u32 off, u32 w, u32 h, u32 dxgi, int kind, int* reuse)
++{
++    *reuse = 0;
++    int slot = off_rt_find_kind(off, kind);
++    if (slot >= 0) {
++        const OffRT* r = &s_d3d.off_rt[slot];
++        if (r->w == w && r->h == h && r->dxgi == dxgi) *reuse = 1;
++        return slot;
++    }
+     for (int i = 0; i < MAX_OFF_RTS; i++)
+-        if (s_d3d.off_rt[i].res && s_d3d.off_rt[i].off == off) return i;
++        if (!s_d3d.off_rt[i].res) return i;
++    for (int i = 0; i < MAX_OFF_RTS; i++)   /* evict an entry not used this frame */
++        if (!s_d3d.off_rt[i].used) return i;
+     return -1;
+ }
+ 
++/* Offscreen-target creations: every one costs a committed resource, a guest-memory upload buffer and its CPU conversion, so
++ * a steady stream of them is a frame-rate fault. s_offrt_recreates counts the ones that replace a live resource (a size or
++ * format change, or an eviction); [OFFRT] prints the first 16 and then every 500th, and PERF=1 shows the count per line. */
++static u32 s_offrt_creates, s_offrt_recreates, s_perf_rt_creates;
++static void off_rt_note_create(int slot, u32 off, u32 w, u32 h, u32 dxgi, int kind)
++{
++    const OffRT* r = &s_d3d.off_rt[slot];
++    s_offrt_creates++; s_perf_rt_creates++;
++    if (!r->res) return;
++    s_offrt_recreates++;
++    if (s_offrt_recreates <= 16u || (s_offrt_recreates % 500u) == 0)
++        fprintf(stderr, "[OFFRT] recreate #%u slot %d: off 0x%08X %s %ux%u dxgi %u -> off 0x%08X %s %ux%u dxgi %u (%s)%c",
++                s_offrt_recreates, slot, r->off, r->kind == OFFRT_DEPTHF ? "depth-copy" : "colour", r->w, r->h, r->dxgi,
++                off, kind == OFFRT_DEPTHF ? "depth-copy" : "colour", w, h, dxgi,
++                r->off != off ? "evicted" : (r->dxgi != dxgi ? "format change" : "size change"), 10);
++}
++/* The slot now holds (off, kind) with a new resource: nothing has been copied into it from a depth surface yet. */
++static void off_rt_assign(int slot, u32 off, u32 w, u32 h, u32 dxgi, int kind)
++{
++    OffRT* r = &s_d3d.off_rt[slot];
++    r->off = off; r->w = w; r->h = h; r->dxgi = dxgi; r->kind = kind;
++    r->used = 1;
++    r->conv_ds = -1; r->conv_gen = 0;
++}
++
+ /* A replacement can occur while the current command list is still open.
+  * Waiting for already-submitted work cannot make an object in that list safe
+  * to release. Keep both the target and its initialization upload alive until
+@@ -5569,8 +6033,8 @@ static void release_retired_d3d_resources(void)
+ }
+ 
+ /* Ensure an RT resource exists for this surface; (re)creates the RTV at
+- * rt_rtv_heap[i] and the SRV at srv_heap[RT_SRV_BASE+i]. */
+-static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
++ * rt_rtv_heap[i] and the SRV at srv_heap[RT_SRV_BASE+i]. kind: OFFRT_COLOR or OFFRT_DEPTHF (0061). */
++static int off_rt_get_kind(u32 off, u32 w, u32 h, u32 rsx_fmt, int kind)
+ {
+     if (!off || !s_d3d.rt_rtv_heap || !s_d3d.srv_heap) return -1;
+     if (!w) w = s_d3d.width;
+@@ -5584,19 +6048,10 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
+     { static int f8 = -1;
+       if (f8 < 0) { const char* e = getenv("RT_FORCE_RGBA8"); f8 = e ? atoi(e) : 0; }
+       if (f8) want_fmt = DXGI_FORMAT_R8G8B8A8_UNORM; }
+-    int slot = off_rt_find(off);
+-    if (slot >= 0) {
+-        OffRT* r = &s_d3d.off_rt[slot];
+-        if (r->w == w && r->h == h && r->dxgi == (u32)want_fmt) { r->used = 1; return slot; }
+-    } else {
+-        for (int i = 0; i < MAX_OFF_RTS; i++)
+-            if (!s_d3d.off_rt[i].res) { slot = i; break; }
+-        if (slot < 0) {   /* evict an entry not used this frame */
+-            for (int i = 0; i < MAX_OFF_RTS; i++)
+-                if (!s_d3d.off_rt[i].used) { slot = i; break; }
+-            if (slot < 0) return -1;
+-        }
+-    }
++    int reuse = 0;
++    const int slot = off_rt_choose(off, w, h, (u32)want_fmt, kind, &reuse);
++    if (slot < 0) { rt_drop_note_pool(off, w, h, kind); return -1; }
++    if (reuse) { s_d3d.off_rt[slot].used = 1; return slot; }
+     OffRT* r = &s_d3d.off_rt[slot];
+     D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+     D3D12_RESOURCE_DESC td = {0};
+@@ -5613,15 +6068,15 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
+             D3D12_RESOURCE_STATE_COPY_DEST, &cv,
+             &IID_ID3D12Resource, (void**)&new_resource)))
+         return -1;
++    off_rt_note_create(slot, off, w, h, (u32)want_fmt, kind);
+     if (!retire_d3d_resources(&r->res, &r->up)) {
+         new_resource->lpVtbl->Release(new_resource);
+         return -1;
+     }
+     r->res = new_resource;
+-    r->off = off; r->w = w; r->h = h; r->dxgi = (u32)want_fmt;
++    off_rt_assign(slot, off, w, h, (u32)want_fmt, kind);
+     r->st = D3D12_RESOURCE_STATE_COPY_DEST;
+-    r->used = 1;
+-    rdoc_name((ID3D12Object*)r->res, "rt 0x%08X %ux%u rsxfmt %02X", off, w, h, rsx_fmt);
++    rdoc_name((ID3D12Object*)r->res, "rt 0x%08X %ux%u rsxfmt %02X%s", off, w, h, rsx_fmt, kind == OFFRT_DEPTHF ? " depth-copy" : "");
+ 
+     /* Populate the new RT from guest memory: titles CPU-initialise their
+      * render-target buffers (wave fills the height fields with texels of
+@@ -5725,6 +6180,29 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
+                slot, off, w, h);
+     return slot;
+ }
++static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt) { return off_rt_get_kind(off, w, h, rsx_fmt, OFFRT_COLOR); }
++
++/* Does the copy in slot rt still have to be made from depth surface ds? Per copy (0061): a depth surface read both as a float
++ * depth texture and through its A8R8G8B8 view has two copies, and a recreated copy starts empty. Under RSX_DEPTH_COPY_SLOT=0
++ * the 0060 rule: one record per depth surface. */
++static int off_rt_copy_stale(int rt, int ds)
++{
++    if (!offrt_kinds_on()) return s_d3d.off_ds[ds].conv_gen != s_d3d.off_ds[ds].gen;
++    const OffRT* r = &s_d3d.off_rt[rt];
++    return !(r->conv_ds == ds && r->conv_gen == s_d3d.off_ds[ds].gen);
++}
++static void off_rt_note_converted(int rt, int ds)
++{
++    s_d3d.off_ds[ds].conv_gen = s_d3d.off_ds[ds].gen;
++    s_d3d.off_rt[rt].conv_ds = ds;
++    s_d3d.off_rt[rt].conv_gen = s_d3d.off_ds[ds].gen;
++}
++/* Depth surface slot ds holds a new resource: no copy made from the old one is current. */
++static void off_rt_forget_ds(int ds)
++{
++    for (int i = 0; i < MAX_OFF_RTS; i++)
++        if (s_d3d.off_rt[i].conv_ds == ds) s_d3d.off_rt[i].conv_ds = -1;
++}
+ 
+ static D3D12_CPU_DESCRIPTOR_HANDLE off_rt_rtv(int slot)
+ {
+@@ -5831,7 +6309,7 @@ static int off_ds_get(u32 off, u32 w, u32 h)
+         for (i = 0; i < MAX_OFF_DS && s_d3d.off_ds[i].res; i++) {}
+         if (i >= MAX_OFF_DS) {
+             for (i = 0; i < MAX_OFF_DS && s_d3d.off_ds[i].last_frame == s_d3d.frame_count; i++) {}
+-            if (i >= MAX_OFF_DS) return -1;
++            if (i >= MAX_OFF_DS) { ds_drop_note_pool(off, w, h); return -1; }
+         }
+     }
+     if (!s_d3d.ds_heap) {
+@@ -5865,6 +6343,7 @@ static int off_ds_get(u32 off, u32 w, u32 h)
+     z->off = off; z->w = w; z->h = h;
+     z->st = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+     z->cleared = 0; z->gen = 0; z->conv_gen = 0xFFFFFFFFu;
++    off_rt_forget_ds(i);   /* 0061: copies made from the old resource are not current */
+     z->last_frame = s_d3d.frame_count;
+     D3D12_DEPTH_STENCIL_VIEW_DESC dv = {0};
+     dv.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+@@ -6003,9 +6482,12 @@ static void ds_convert(int i, int rt)
+     gh.ptr += (u64)(DS_SRV_BASE + i * 2) * s_d3d.srv_inc;
+     cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 0, gh);
+     cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    const int marks = s_marks_on == 1 && s_marks_cl2;   /* 9201 */
++    if (marks) gpu_mark(0, 0x8000u | (u32)i);
+     cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
++    if (marks) gpu_mark(1, 0x8000u | (u32)i);
+     off_ds_transition(i, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+-    s_d3d.off_ds[i].conv_gen = s_d3d.off_ds[i].gen;
++    off_rt_note_converted(rt, i);
+ }
+ 
+ /* Set by the present entry point: 1 = this batch ends with a swapchain
+@@ -6497,6 +6979,35 @@ static void rt_wb_queue_all(void)
+ }
+ 
+ /* At the start of a frame, after its GPU wait: the copies queued at the end of the previous one are done. */
++/* 9202 (diagnostic): RSX_MAIN_RT_WRITEBACK_LOG=<N> prints, every N frames (1 = every frame), one line per written-back target:
++ * "[RT-WB-LOG] frame F t=<ms> target X: mean R G B A, A min..max, checksum" from the host pixels (R8G8B8A8) just written into guest
++ * memory. With the flip lines (GCM_FLIPCOUNT) and the screenshots it shows whether the exposure input jumped at a flash frame.
++ * Unset or 0: off (one branch per write-back). */
++static u32 rt_wb_log_every(void)
++{
++    static int v = -1;
++    if (v < 0) { const char* e = getenv("RSX_MAIN_RT_WRITEBACK_LOG"); v = (e && *e) ? atoi(e) : 0; if (v < 0) v = 0; }
++    return (u32)v;
++}
++/* Channel means and the alpha range of a w x h R8G8B8A8 picture with the given row pitch. */
++static void rt_wb_stats(const u8* px, u32 w, u32 h, u32 pitch, double mean[4], u32* amin, u32* amax)
++{
++    double sum[4] = {0, 0, 0, 0};
++    u32 lo = 255, hi = 0;
++    for (u32 y = 0; y < h; y++) {
++        const u8* row = px + (u64)y * pitch;
++        for (u32 x = 0; x < w; x++) {
++            for (int c = 0; c < 4; c++) sum[c] += row[x * 4 + c];
++            const u32 a = row[x * 4 + 3];
++            if (a < lo) lo = a;
++            if (a > hi) hi = a;
++        }
++    }
++    const double n = (double)w * h;
++    for (int c = 0; c < 4; c++) mean[c] = n > 0 ? sum[c] / n : 0.0;
++    *amin = n > 0 ? lo : 0; *amax = n > 0 ? hi : 0;
++}
++
+ static void rt_wb_flush(void)
+ {
+     extern uint8_t* vm_base;
+@@ -6509,6 +7020,15 @@ static void rt_wb_flush(void)
+         if (FAILED(e->rb->lpVtbl->Map(e->rb, 0, &rr, &mp)) || !mp) continue;
+         const char* why = NULL; u32 csum = 0;
+         const u32 n = rt_wb_apply_guest(&e->job, (const u8*)mp, e->rbpitch, &why, &csum);
++        { const u32 every = rt_wb_log_every();   /* 9202 */
++          if (every && n && (s_d3d.frame_count % every) == 0) {
++              extern unsigned long long ps3_ms_now(void);
++              double mean[4]; u32 amin, amax;
++              rt_wb_stats((const u8*)mp, e->job.hw, e->job.hh, e->rbpitch, mean, &amin, &amax);
++              fprintf(stderr, "[RT-WB-LOG] frame %llu t=%llu target 0x%08X: mean R %.1f G %.1f B %.1f A %.1f, A %u..%u, checksum 0x%08X%c",
++                      (unsigned long long)s_d3d.frame_count, ps3_ms_now(), e->job.off, mean[0], mean[1], mean[2], mean[3], amin, amax,
++                      csum, 10);
++          } }
+         D3D12_RANGE wr = {0, 0};
+         e->rb->lpVtbl->Unmap(e->rb, 0, &wr);
+         if (s_wb_logged < 6) { s_wb_logged++;
+@@ -6518,8 +7038,26 @@ static void rt_wb_flush(void)
+     }
+ }
+ 
++/* 9200: PS3_FTRACE spans for one rendered batch: D3D_FRAME (instant: serial -> guest flip count, buffer) and D3D_RENDER
++ * around the whole of it, so the trace separates the FIFO walk (DRAIN minus D3D_RENDER) from the D3D12 work under it
++ * (D3D_FENCE, D3D_EXEC, D3D_PRESENT inside D3D_RENDER). Off: one PS3_FT_ON branch. */
++static void render_frame_body(void);
+ static void render_frame(void)
+ {
++    if (!PS3_FT_ON()) { render_frame_body(); return; }
++    extern unsigned cellGcm_flip_request_count(void);
++    const unsigned serial = __atomic_add_fetch(&s_ft_next_render_serial, 1u, __ATOMIC_RELAXED);
++    s_ft_render_serial = serial;
++    const u32 draws = s_d3d.draw_count, presents = (u32)s_present_this_frame;
++    const uint64_t t0 = ps3_ft_now();
++    ps3_ft_span(PS3_FT_D3D_FRAME, serial, cellGcm_flip_request_count(), s_d3d.present_buffer_id, t0, t0);
++    render_frame_body();
++    ps3_ft_span(PS3_FT_D3D_RENDER, serial, draws, presents, t0, ps3_ft_now());
++    s_ft_render_serial = 0;
++}
++static void render_frame_body(void)
++{
++    vb_full_frame_report();   /* 0066: the batch about to be replayed: full vertex buffer? peak use */
+     double _rf0 = perf_on() ? perf_now() : 0.0;
+     u32 fi = s_d3d.frame_index;
+ 
+@@ -6820,7 +7358,8 @@ static void render_frame(void)
+             if (ds < 0) continue;
+             s_d3d.off_ds[ds].last_frame = s_d3d.frame_count;
+             /* a depth-format texture gets the depth as a float (surface format 0x0D = X32F), anything else the guest's A8R8G8B8 view */
+-            off_rt_get(dr->tex[_u].raw, s_d3d.off_ds[ds].w, s_d3d.off_ds[ds].h, tex_is_depth_fmt(dr->tex[_u].fmt & 0x9Fu) ? 0x0Du : 0x08u);
++            off_rt_get_kind(dr->tex[_u].raw, s_d3d.off_ds[ds].w, s_d3d.off_ds[ds].h, tex_is_depth_fmt(dr->tex[_u].fmt & 0x9Fu) ? 0x0Du : 0x08u,
++                            off_rt_kind_for_tex(dr->tex[_u].fmt));   /* 0061: the float copy in its own slot */
+         }
+     }
+ 
+@@ -6927,7 +7466,9 @@ static void render_frame(void)
+              * draw (ds_convert). */
+             if (dr->tex[_u].set) {
+                 const int ds = off_ds_find(dr->tex[_u].raw);
+-                const int crt = ds >= 0 ? off_rt_find(dr->tex[_u].raw) : -1;
++                if (ds < 0 && tex_is_depth_fmt(dr->tex[_u].fmt & 0x9Fu))
++                    ds_drop_note_tex(_d, _u, dr->tex[_u].raw, dr->tex[_u].fmt, dr->fp_addr);   /* 0062 */
++                const int crt = ds >= 0 ? off_rt_find_kind(dr->tex[_u].raw, off_rt_kind_for_tex(dr->tex[_u].fmt)) : -1;
+                 if (crt >= 0) {
+                     dr->tex_rt[_u] = crt;
+                     dr->tex_ds[_u] = ds;
+@@ -7264,12 +7805,23 @@ static void render_frame(void)
+             D3D12_CPU_DESCRIPTOR_HANDLE cur_dsv = dsv_handle;
+             double _rec0 = perf_on() ? perf_now() : 0.0;
+             int seen_small_vp = 0, captured = 0;
++            const int marks = gpu_marks_ready();   /* 9201 */
++            if (marks) {
++                s_marks_serial++;
++                for (u32 d = 0; d < s_d3d.draw_count && d < MAX_DRAWS; d++) {
++                    const D3D12DrawRecord* dr = &s_d3d.draws[d];
++                    GpuMarkOp* m = &s_marks_ops[s_marks_serial & 1u][d];
++                    m->fp = dr->fp_addr; m->rt_off = dr->rt_off; m->rt_fmt = dr->rt_fmt; m->zeta = dr->zeta_off;
++                    m->verts = dr->indexed ? dr->index_count : dr->vertex_count;
++                    m->flags = (dr->indexed ? 1u : 0u) | (dr->no_color ? 2u : 0u) | (dr->is_clear ? 4u : 0u);
++                }
++            }
+             for (u32 d = 0; d < s_d3d.draw_count && d < MAX_DRAWS; d++) {
+                 const D3D12DrawRecord* dr = &s_d3d.draws[d];
+                 if (!dr->is_vp) continue;
+                 for (int _u = 0; _u < 16; _u++) {
+                     const int ds = dr->tex_ds[_u];
+-                    if (ds < 0 || ds == cur_z || s_d3d.off_ds[ds].conv_gen == s_d3d.off_ds[ds].gen)
++                    if (ds < 0 || dr->tex_rt[_u] < 0 || ds == cur_z || !off_rt_copy_stale(dr->tex_rt[_u], ds))
+                         continue;
+                     ds_convert(ds, dr->tex_rt[_u]);
+                     s_d3d.cmd_list->lpVtbl->SetGraphicsRootSignature(s_d3d.cmd_list, s_d3d.vp_root_sig);
+@@ -7310,6 +7862,8 @@ static void render_frame(void)
+                  * without one (and for display targets, as before). */
+                 const int wantz = (dr->zeta_off && (want >= 0 || dr->no_color))
+                                 ? off_ds_find(dr->zeta_off) : -1;
++                if (wantz < 0 && dr->zeta_off && (want >= 0 || dr->no_color))
++                    ds_drop_note_draw(d, dr->fp_addr, dr->rt_off, dr->zeta_off, dr->zs_key);   /* 0062 */
+                 if (want != cur_rt || wantm[0] != cur_m[0] ||
+                     wantm[1] != cur_m[1] || wantm[2] != cur_m[2] ||
+                     wantz != cur_z || dr->no_color != cur_nc || force_rebind) {
+@@ -7604,11 +8158,16 @@ static void render_frame(void)
+                         s_d3d.cmd_list->lpVtbl->IASetIndexBuffer(s_d3d.cmd_list, &ibv);
+                         ib_bound = 1;
+                     }
++                    if (marks) gpu_mark(0, d);   /* 9201 */
+                     s_d3d.cmd_list->lpVtbl->DrawIndexedInstanced(s_d3d.cmd_list,
+                         dr->index_count, 1, dr->ib_first, (INT)(dr->vb_byte_offset / 256), 0);
+-                } else
++                    if (marks) gpu_mark(1, d);
++                } else {
++                if (marks) gpu_mark(0, d);   /* 9201 */
+                 s_d3d.cmd_list->lpVtbl->DrawInstanced(s_d3d.cmd_list,
+                     dr->vertex_count, 1, dr->vb_byte_offset / 256, 0);
++                if (marks) gpu_mark(1, d);
++                }
+                 cap_op_readback(d, dr, cur_rt, cur_m, s_d3d.render_targets[fi]);
+                 /* VP_SUBMIT=<N>: prove the VP pass actually reaches the GPU.
+                  * "records exist" and "draws were submitted" are different
+@@ -7624,6 +8183,7 @@ static void render_frame(void)
+                             dr->vs_idx, dr->cb_slot, dr->vb_byte_offset / 256,
+                             dr->cull, dr->blend, 10); } }
+             }
++            if (marks) gpu_mark(1, 0xFFFFu);   /* 9201: everything this batch replayed has finished */
+             rt_wb_queue_all();   /* copies of the main-memory colour targets this batch wrote, flushed next frame */
+             if (perf_on()) s_perf_gpu += perf_now() - _rec0;   /* reuse: record time */
+             /* Leave the backbuffer bound for the dump/present epilogue. */
+@@ -7701,7 +8261,7 @@ static void render_frame(void)
+             double fr = s_perf_frame > 0 ? s_perf_frame : 1;
+             fprintf(stderr, "[PERF] %.2f fps | tex %.2fs (%.0f%%, %d calls) | vtx %.2fs"
+                             " (%.0f%%, %.0fk verts) | render_frame %.2fs (%.0f%%)"
+-                            " | prepass %.2fs (%.0f%%) [srv %.2fs %.0f%% | pso %.2fs %.0f%% %d calls %d MISS %dKB hashed] | guest %.2fs (%.0f%%)%c",
++                            " | prepass %.2fs (%.0f%%) [srv %.2fs %.0f%% | pso %.2fs %.0f%% %d calls %d MISS %dKB hashed] | guest %.2fs (%.0f%%) | rt-create %u | compile %u x %.0f ms | shader cache %u hits%c",
+                     20.0 / fr,
+                     s_perf_tex, 100.0 * s_perf_tex / fr, s_perf_ntex,
+                     s_perf_vtx, 100.0 * s_perf_vtx / fr,
+@@ -7711,11 +8271,11 @@ static void render_frame(void)
+                     s_perf_srv, 100.0 * s_perf_srv / fr,
+                     s_perf_pso, 100.0 * s_perf_pso / fr,
+                     s_perf_pso_calls, s_perf_pso_miss, s_perf_pso_hashbytes / 1024,
+-                    fr - s_perf_rf, 100.0 * (fr - s_perf_rf) / fr, 10);
++                    fr - s_perf_rf, 100.0 * (fr - s_perf_rf) / fr, s_perf_rt_creates, s_perf_cmp_n, s_perf_cmp_ms, s_perf_shc_hits, 10);
+             s_perf_frame = 0.0; s_perf_tex = 0.0; s_perf_vtx = 0.0; s_perf_rf = 0.0;
+             s_perf_gpu = 0.0; s_perf_pre = 0.0; s_perf_srv = 0.0; s_perf_pso = 0.0;
+             s_perf_pso_calls = 0; s_perf_pso_miss = 0; s_perf_pso_hashbytes = 0;
+-            s_perf_ntex = 0; s_perf_texbytes = 0; s_perf_nverts = 0;
++            s_perf_ntex = 0; s_perf_texbytes = 0; s_perf_nverts = 0; s_perf_rt_creates = 0; s_perf_cmp_n = 0; s_perf_cmp_ms = 0.0; s_perf_shc_hits = 0;
+         }
+     }
+     { static int dt = -1;
+@@ -7886,7 +8446,9 @@ skip_dump_consider: ;
+     /* Close and execute */
+     s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
+     ID3D12CommandList* cmd_lists[] = {(ID3D12CommandList*)s_d3d.cmd_list};
+-    s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, cmd_lists);
++    { const uint64_t ft_x0 = PS3_FT_ON() ? ps3_ft_now() : 0;   /* 9200 */
++      s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, cmd_lists);
++      if (ft_x0) ps3_ft_span(PS3_FT_D3D_EXEC, s_ft_render_serial, 0, 0, ft_x0, ps3_ft_now()); }
+ 
+     /* D3D12_IQ=1: drain the debug layer's message queue after submitting the
+      * frame. The legacy (is_vp=0) DrawInstanced path silently produced ZERO
+@@ -8011,8 +8573,11 @@ skip_dump_consider: ;
+      * title past the display's rate. Skipped for an offscreen-only batch. */
+     if (s_present_this_frame) {
+         const int vsync = !d3d12_vsync_off();
++        const uint64_t ft_present_start = PS3_FT_ON() ? ps3_ft_now() : 0;   /* 9200 */
+         const HRESULT hr = s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, vsync,
+             !vsync && s_d3d.tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
++        if (ft_present_start) ps3_ft_span(PS3_FT_D3D_PRESENT, s_ft_render_serial, s_d3d.present_buffer_id, (u32)hr,
++                                          ft_present_start, ps3_ft_now());
+         present_counts_record(hr);
+         if (FAILED(hr)) report_removed_device("Present", hr);
+     }
+@@ -8059,6 +8624,7 @@ static void d3d12_shutdown(void* ud)
+ {
+     (void)ud;
+     if (present_counts_enabled()) present_counts_report("shutdown");
++    shc_close();   /* 0065 */
+     printf("[D3D12] Backend shutdown\n");
+ }
+ 
+@@ -8571,10 +9137,11 @@ static void vtx_wild_check(const rsx_state* state, u32 vi, const float* v)
+     s_vtx_wild_printed++;
+     extern uint8_t* vm_base;
+     extern u32 cellGcmResolveLocated(int local, u32 offset);
+-    const u32 off = (a->offset & 0x7FFFFFFFu) + vi * a->stride;
++    const u32 off = rsx_vtx_array_offset(state, a->offset & 0x7FFFFFFFu) + vi * a->stride;   /* 0068 */
+     const u32 ea = (a->offset & 0x80000000u) ? cellGcmResolveLocated(0, off) : cellGcmResolveLocated(1, off);
+-    fprintf(stderr, "[VTXWILD] #%u (%s) fp=0x%08X a0 F%u stride %u offset 0x%08X: vertex %u -> (%g, %g, %g), %s 0x%08X",
+-            s_vtx_wild, nonfinite ? "nan/inf" : "huge finite", fp, a->size, a->stride, a->offset, vi, v[0], v[1], v[2],
++    fprintf(stderr, "[VTXWILD] #%u (%s) fp=0x%08X a0 type %u size %u stride %u offset 0x%08X base 0x%X/%u: vertex %u -> (%g, %g, %g), %s 0x%08X",
++            s_vtx_wild, nonfinite ? "nan/inf" : "huge finite", fp, a->type, a->size, a->stride, a->offset,
++            state->vertex_data_base_offset, state->vertex_data_base_index, vi, v[0], v[1], v[2],
+             (a->offset & 0x80000000u) ? "MAIN" : "LOCAL", ea);
+     if (vm_base && ea != 0xFFFFFFFFu) {
+         fprintf(stderr, " raw record:");
+@@ -8584,18 +9151,25 @@ static void vtx_wild_check(const rsx_state* state, u32 vi, const float* v)
+     fprintf(stderr, "\n");
+ }
+ 
++/* out16 is often the mapped vertex buffer itself (upload_tris_vp, upload_tris_vp_ix: an UPLOAD heap, write-combined CPU memory).
++ * Reading it back is uncached and also drains the write-combining buffers: the wild-position check (0052, default on) read the
++ * position it had just written there, which cost about 2.5 us per vertex instead of 33 ns (renderer lane bench-vtxwild.txt) and
++ * halved Training's frame rate (runs 150 / 156: 13.7 / 30.4 fps with VTX_WILD on / off). 0063: the position is fetched into a
++ * local, checked there and then stored; nothing reads out16. */
+ static void read_vp_vertex(const rsx_state* state, u32 vi, VPSlot* out16)
+ {
+     if (s_vs_on > 0) s_vs.conv++;
+-    for (int i = 0; i < 16; i++) {
++    {
++        float pos[4];
++        rsx_fetch_attrib(state, 0, vi, pos);
++        const rsx_vertex_attrib* a = &state->vertex_attribs[0];
++        u32 n = a->size ? a->size : 4; if (n > 4) n = 4;
++        rsx_vtx_pos_dbg(state, pos, n);
++        vtx_wild_check(state, vi, pos);
++        memcpy(out16[0].v, pos, sizeof pos);
++    }
++    for (int i = 1; i < 16; i++)
+         rsx_fetch_attrib(state, i, vi, out16[i].v);
+-        if (i == 0) {
+-            const rsx_vertex_attrib* a = &state->vertex_attribs[0];
+-            u32 n = a->size ? a->size : 4; if (n > 4) n = 4;
+-            rsx_vtx_pos_dbg(state, out16[0].v, n);
+-            vtx_wild_check(state, vi, out16[0].v);
+-        }
+-    }
+ }
+ 
+ /* Per-draw vertex cache for the paths that expand one guest vertex into
+@@ -8771,7 +9345,7 @@ static u32 upload_quads_vp(const rsx_state* state, u32 first, u32 count)
+     vp_attrs_dbg(state);
+     u32 quads = count / 4;
+     u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+-    if (quads * 6 > maxv) quads = maxv / 6;
++    if (quads * 6 > maxv) { vb_cut_note(state, quads * 6, (maxv / 6) * 6); quads = maxv / 6; }   /* 0066 */
+     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
+     u32 o = 0;
+@@ -8804,7 +9378,7 @@ static u32 upload_tris_vp(const rsx_state* state, u32 first, u32 count)
+     if (!state->vertex_attribs[0].enabled) return 0;
+     vp_attrs_dbg(state);
+     u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+-    if (count > maxv) { s_drop_draws++;
++    if (count > maxv) { s_drop_draws++; vb_cut_note(state, count, maxv - (maxv % 3));   /* 0066 */
+         { static int _n = 0; if (getenv("VBFULL") && PS3_LOG_FIRST(_n, 12))
+             fprintf(stderr, "[VBFULL] fp=0x%X wanted %u verts, room for %u%c",
+                     state->shader_program, count, maxv, 10); }
+@@ -8871,7 +9445,7 @@ static u32 upload_strip_vp(const rsx_state* state, u32 first, u32 count, int fan
+     if (count < 3) return 0;
+     u32 tris = count - 2;
+     u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+-    if (tris * 3 > maxv) tris = maxv / 3;
++    if (tris * 3 > maxv) { vb_cut_note(state, tris * 3, (maxv / 3) * 3); tris = maxv / 3; }   /* 0066 */
+     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
+     u32 o = 0;
+@@ -8897,7 +9471,7 @@ static u32 upload_quad_strip_vp(const rsx_state* state, u32 first, u32 count)
+     if (count < 4) return 0;
+     u32 quads = (count - 2) / 2;
+     u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+-    if (quads * 6 > maxv) quads = maxv / 6;
++    if (quads * 6 > maxv) { vb_cut_note(state, quads * 6, (maxv / 6) * 6); quads = maxv / 6; }   /* 0066 */
+     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
+     u32 o = 0;
+@@ -8932,10 +9506,10 @@ static u32 read_guest_index(const rsx_state* st, u32 k)
+     const u8* p = vm_base + base;
+     if (((st->index_array_dma >> 4) & 0xF) == 1) {
+         p += (u64)k * 2;
+-        return ((u32)p[0] << 8) | p[1];
++        return rsx_vtx_index(st, ((u32)p[0] << 8) | p[1]);   /* 0068: plus the base index */
+     }
+     p += (u64)k * 4;
+-    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
++    return rsx_vtx_index(st, ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3]);
+ }
+ 
+ /* Indexed variants of the VP-path uploads. */
+@@ -8946,7 +9520,7 @@ static u32 upload_quads_vp_indexed(const rsx_state* state, u32 first, u32 count)
+     if (!state->vertex_attribs[0].enabled) return 0;
+     u32 quads = count / 4;
+     u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+-    if (quads * 6 > maxv) quads = maxv / 6;
++    if (quads * 6 > maxv) { vb_cut_note(state, quads * 6, (maxv / 6) * 6); quads = maxv / 6; }   /* 0066 */
+     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
+     u32 o = 0;
+@@ -9040,9 +9614,9 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
+     u32 n = s_ix_nverts;
+     for (u32 k = 0; k < count; k++) {
+         const u32 kk = first + k;
+-        const u32 ix = sixteen ? (((u32)ip[kk * 2] << 8) | ip[kk * 2 + 1])
++        const u32 ix = rsx_vtx_index(state, sixteen ? (((u32)ip[kk * 2] << 8) | ip[kk * 2 + 1])
+                                : (((u32)ip[kk * 4] << 24) | ((u32)ip[kk * 4 + 1] << 16) |
+-                                  ((u32)ip[kk * 4 + 2] << 8) | ip[kk * 4 + 3]);
++                                  ((u32)ip[kk * 4 + 2] << 8) | ip[kk * 4 + 3]));   /* 0068: plus the base index */
+         if (ix >= (1u << 20) || s_ix_vbase + n >= MAX_VERTICES) {
+             /* Out of range for the tables, or the buffer is full: abandon the
+              * run; nothing of it is published, the list path takes the draw. */
+@@ -9073,7 +9647,7 @@ static u32 upload_tris_vp_indexed(const rsx_state* state, u32 first, u32 count)
+     if (!state->vertex_attribs[0].enabled) return 0;
+     vp_attrs_dbg(state);
+     u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+-    if (count > maxv) { s_drop_draws++;
++    if (count > maxv) { s_drop_draws++; vb_cut_note(state, count, maxv - (maxv % 3));   /* 0066 */
+         { static int _n = 0; if (getenv("VBFULL") && PS3_LOG_FIRST(_n, 12))
+             fprintf(stderr, "[VBFULL] fp=0x%X wanted %u verts, room for %u%c",
+                     state->shader_program, count, maxv, 10); }
+@@ -9293,7 +9867,7 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
+     if (count < 3) return 0;
+     u32 tris = count - 2;
+     u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+-    if (tris * 3 > maxv) tris = maxv / 3;
++    if (tris * 3 > maxv) { vb_cut_note(state, tris * 3, (maxv / 3) * 3); tris = maxv / 3; }   /* 0066 */
+     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
+     u32 o = 0;
+@@ -9318,7 +9892,7 @@ static u32 upload_quad_strip_vp_indexed(const rsx_state* state, u32 first, u32 c
+     if (count < 4) return 0;
+     u32 quads = (count - 2) / 2;
+     u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+-    if (quads * 6 > maxv) quads = maxv / 6;
++    if (quads * 6 > maxv) { vb_cut_note(state, quads * 6, (maxv / 6) * 6); quads = maxv / 6; }   /* 0066 */
+     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
+     u32 o = 0;
+@@ -9381,11 +9955,12 @@ static u32 upload_stream_vp(const rsx_state* state, u32 prim, u32 first, u32 cou
+                             marker, prim, sixteen ? "16-bit" : "32-bit", state->restart_index_enable, state->restart_index, 10);
+                 continue;
+             }
++            ix = rsx_vtx_index(state, ix);   /* 0068: plus the base index, after the restart compare */
+         }
+         u32 tri[6];
+         const u32 n = rsx_ps_push(&s_ps, ix, tri);
+         if (!n) continue;
+-        if (o + n > maxv) { s_ps.valid = 0; break; }       /* the vertex buffer is full: the rest of the stream is dropped */
++        if (o + n > maxv) { s_ps.valid = 0; vb_cut_note(state, o + n, o); break; }   /* the vertex buffer is full: the rest of the stream is dropped (0066: counted) */
+         for (u32 j = 0; j < n; j++) { read_vp_vertex_cached(state, tri[j], &out[o * 16]); o++; }
+     }
+     s_d3d.vp_vb_offset += o * VP_VERT_STRIDE;
+diff --git a/libs/video/rsx_vertex_fetch.c b/libs/video/rsx_vertex_fetch.c
+index 2d9cd42..643fa4a 100644
+--- a/libs/video/rsx_vertex_fetch.c
++++ b/libs/video/rsx_vertex_fetch.c
+@@ -71,7 +71,7 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
+      * 0x11104480, which is empty -- so every INDEXED mesh fetched zeros and
+      * collapsed to the origin, while non-indexed geometry whose arrays lie
+      * outside the shadowed pages drew fine. */
+-    u32 off = (a->offset & 0x7FFFFFFFu) + ei * a->stride;
++    u32 off = rsx_vtx_array_offset(st, a->offset & 0x7FFFFFFFu) + ei * a->stride;   /* 0068: plus the vertex data base offset */
+     const u8* p = vm_base + ((a->offset & 0x80000000u)
+         ? cellGcmResolveLocated(0, off)   /* MAIN:  IO offset table          */
+         : cellGcmResolveLocated(1, off)); /* LOCAL: VRAM, never the IO table */
+diff --git a/libs/video/tests/test_d3d12_cb_wc.c b/libs/video/tests/test_d3d12_cb_wc.c
+new file mode 100644
+index 0000000..f32de8d
+--- /dev/null
++++ b/libs/video/tests/test_d3d12_cb_wc.c
+@@ -0,0 +1,98 @@
++/* 0064: vp_record_cb never reads back the vertex constants it writes into the mapped constant ring (an UPLOAD heap,
++ * write-combined CPU memory), in the default D3D12 backend.
++ *   1. The fallback-projection test still sees the constants: a draw whose c0..c3 are all zero with a program that reads them
++ *      gets the fallback matrix written (c[0] = 1.358), a draw with real constants keeps them.
++ *   2. Timing on the default hardware adapter: recording 20k draws' constants into a mapped UPLOAD buffer costs less than 1.5x
++ *      the same into ordinary memory plus 300 ns (the 8 KB write-combined copy per draw remains; measured 265 vs 109 ns). Before 0064 the zero test read c[0]
++ *      back from the UPLOAD buffer after every copy. SKIP without a hardware adapter.
++ * On a tree without 0064 check 2 FAILS. python3 tools/test_d3d12_cb_wc.py */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_d3d12_backend.c"
++
++u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
++static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); return 0; }
++unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
++u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
++int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
++void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
++u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory write"); }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 0; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
++                            else fprintf(stderr, "ok   %s\n", name); } while (0)
++
++static double time_draws(u32 ndraws)
++{
++    LARGE_INTEGER f, t0, t1;
++    QueryPerformanceFrequency(&f);
++    QueryPerformanceCounter(&t0);
++    for (u32 i = 0; i < ndraws; i++) vp_record_cb(i % MAX_DRAWS, -1, NULL);
++    QueryPerformanceCounter(&t1);
++    return (double)(t1.QuadPart - t0.QuadPart) * 1e9 / (double)f.QuadPart / ndraws;
++}
++
++int main(void)
++{
++    vm_base = (u8*)calloc(1, 0x1000);
++    static rsx_state st;
++    s_d3d.current_rsx_state = &st;
++    s_d3d.vp_fpcb_mapped = NULL;
++    const size_t ring = (size_t)2 * MAX_DRAWS * VP_CB_STRIDE;
++    u8* plain = (u8*)calloc(1, ring);
++    s_d3d.vp_cb_mapped = plain;
++
++    /* 1. the fallback test on the source constants */
++    s_d3d.vp_uses_c03 = 1;
++    vp_record_cb(3, -1, NULL);                           /* c0..c3 all zero, the program reads them */
++    const float* c = (const float*)(plain + ((u64)s_d3d.vp_parity * MAX_DRAWS + 3) * VP_CB_STRIDE);
++    CHECK(c[0] == 1.358f && c[5] == 2.414f, "all-zero c0..c3 with a program that reads them: the fallback matrix is written");
++    st.vertex_constants[0][0] = 0.5f; st.vertex_constants[1][1] = 0.75f;
++    vp_record_cb(4, -1, NULL);
++    c = (const float*)(plain + ((u64)s_d3d.vp_parity * MAX_DRAWS + 4) * VP_CB_STRIDE);
++    CHECK(c[0] == 0.5f && c[5] == 0.75f, "real constants are kept");
++    s_d3d.vp_uses_c03 = 0;
++
++    /* 2. timing into a mapped UPLOAD heap */
++    ID3D12Device* dev = NULL; IDXGIFactory4* fac = NULL; IDXGIAdapter1* ad = NULL; int hw = 0;
++    if (SUCCEEDED(CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&fac))) {
++        for (UINT i = 0; fac->lpVtbl->EnumAdapters1(fac, i, &ad) != DXGI_ERROR_NOT_FOUND; i++) {
++            DXGI_ADAPTER_DESC1 d; ad->lpVtbl->GetDesc1(ad, &d);
++            if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
++                SUCCEEDED(D3D12CreateDevice((IUnknown*)ad, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void**)&dev))) { hw = 1; break; }
++            ad->lpVtbl->Release(ad); ad = NULL;
++        }
++    }
++    if (!hw) {
++        fprintf(stderr, "SKIP timing: no hardware adapter\n");
++    } else {
++        D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
++        D3D12_RESOURCE_DESC rd = {0}; rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = ring; rd.Height = 1;
++        rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++        ID3D12Resource* up = NULL; void* mp = NULL; D3D12_RANGE nr = {0, 0};
++        if (FAILED(dev->lpVtbl->CreateCommittedResource(dev, &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
++                &IID_ID3D12Resource, (void**)&up)) || FAILED(up->lpVtbl->Map(up, 0, &nr, &mp))) {
++            fprintf(stderr, "FAIL fixture: no upload buffer\n"); return 1;
++        }
++        const u32 n = 20000;
++        s_d3d.vp_cb_mapped = plain; (void)time_draws(2000);     /* warm */
++        const double ns_p = time_draws(n);
++        s_d3d.vp_cb_mapped = mp;    (void)time_draws(2000);
++        const double ns_u = time_draws(n);
++        fprintf(stderr, "per recorded draw: %.0f ns into ordinary memory, %.0f ns into the UPLOAD heap (%.2fx)\n", ns_p, ns_u, ns_u / ns_p);
++        CHECK(ns_u < 1.5 * ns_p + 300.0, "recording constants into the mapped UPLOAD ring has no read-back stall (under 1.5x ordinary memory + 300 ns; the 8 KB write-combined copy itself remains)");
++        s_d3d.vp_cb_mapped = NULL;
++    }
++    fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++    return failures ? 1 : 0;
++}
+diff --git a/libs/video/tests/test_d3d12_compile_log.c b/libs/video/tests/test_d3d12_compile_log.c
+new file mode 100644
+index 0000000..3cd91dc
+--- /dev/null
++++ b/libs/video/tests/test_d3d12_compile_log.c
+@@ -0,0 +1,85 @@
++/* 9203 (diagnostic): the guest compile / pipeline timing log, in the default D3D12 backend, no device.
++ *   1. Default threshold 20 ms: a 50 ms compile prints "[COMPILE] fs prog 0x00A4D681 50.x ms ..."; a 1 ms one does not, but both
++ *      are counted (s_cmp_n, s_cmp_total_ms, and the PERF counters).
++ *   2. RSX_COMPILE_LOG_MS=100 (run "100"): the 50 ms compile is counted, not printed. A negative value (run "off"): nothing printed.
++ *   3. At most 400 lines.
++ * The calls around D3DCompile and CreateGraphicsPipelineState are in the device paths: not covered here (not run).
++ * python3 tools/test_d3d12_compile_log.py */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_d3d12_backend.c"
++#include <io.h>
++
++u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
++static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); return 0; }
++unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
++u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
++int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
++void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
++u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory write"); }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 1234; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
++                            else fprintf(stderr, "ok   %s\n", name); } while (0)
++
++static char* capture_stderr(void (*fn)(void))
++{
++    char path[] = "compile_log_stderr.txt";
++    fflush(stderr);
++    const int saved = _dup(2);
++    FILE* f = fopen(path, "wb+");
++    if (!f || saved < 0) { fprintf(stderr, "FAIL fixture: cannot redirect stderr\n"); exit(1); }
++    _dup2(_fileno(f), 2);
++    fn();
++    fflush(stderr);
++    _dup2(saved, 2); _close(saved);
++    fseek(f, 0, SEEK_END); const long n = ftell(f); fseek(f, 0, SEEK_SET);
++    char* out = (char*)calloc(1, (size_t)n + 1);
++    if (out && n > 0) fread(out, 1, (size_t)n, f);
++    fclose(f); remove(path);
++    return out ? out : (char*)calloc(1, 1);
++}
++static void slow_and_fast(void)
++{
++    compile_note("fs", 0x00A4D681u, cmp_now_ms() - 50.0);
++    compile_note("vs", 0x12345678u, cmp_now_ms() - 1.0);
++}
++static void many(void) { for (int i = 0; i < 500; i++) compile_note("pipeline", (u32)i, cmp_now_ms() - 60.0); }
++static int count_of(const char* hay, const char* needle)
++{
++    int n = 0; for (const char* p = hay; (p = strstr(p, needle)) != NULL; p += strlen(needle)) n++;
++    return n;
++}
++
++int main(int argc, char** argv)
++{
++    const char* mode = argc > 1 ? argv[1] : "default";
++    if (!strcmp(mode, "100")) _putenv("RSX_COMPILE_LOG_MS=100");
++    if (!strcmp(mode, "off")) _putenv("RSX_COMPILE_LOG_MS=-1");
++    vm_base = (u8*)calloc(1, 0x1000);
++    char* out = capture_stderr(slow_and_fast);
++    fputs(out, stderr);
++    CHECK(s_cmp_n == 2 && s_cmp_total_ms >= 50.0 && s_cmp_total_ms < 80.0 && s_perf_cmp_n == 2, "both compiles are counted and timed");
++    if (!strcmp(mode, "default")) {
++        CHECK(strstr(out, "[COMPILE] fs prog 0x00A4D681 5") && strstr(out, " ms t=1234 (#1,"), "a 50 ms compile is printed with the flip clock");
++        CHECK(!strstr(out, "0x12345678"), "a 1 ms compile is not printed (threshold 20 ms)");
++        free(out);
++        out = capture_stderr(many);
++        CHECK(count_of(out, "[COMPILE]") == 399, "at most 400 lines in all");
++    } else {
++        CHECK(!strstr(out, "[COMPILE]"), !strcmp(mode, "100") ? "RSX_COMPILE_LOG_MS=100: a 50 ms compile is not printed" : "a negative threshold prints nothing");
++    }
++    free(out);
++    fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++    return failures ? 1 : 0;
++}
+diff --git a/libs/video/tests/test_d3d12_drop_logs.c b/libs/video/tests/test_d3d12_drop_logs.c
+new file mode 100644
+index 0000000..db758fd
+--- /dev/null
++++ b/libs/video/tests/test_d3d12_drop_logs.c
+@@ -0,0 +1,110 @@
++/* 0062: the offscreen pools say what they drop, in the default D3D12 backend, no device.
++ *   1. Depth pool: with all MAX_OFF_DS slots bound this frame, off_ds_get of a seventh surface returns -1 (unchanged) and prints a
++ *      [DSDROP] pool line naming the surface and the six slot offsets (before 0062 it returned -1 without a trace:
++ *      shipping-acceptance.md, frames with 12 distinct depth offsets).
++ *   2. Colour pool: with all MAX_OFF_RTS slots in use this frame, off_rt_get of a new target returns -1 and prints an [RTDROP] line.
++ *   3. The lines are rate-limited: a pool that stays full prints the first 8 and then every 1000th, not one per draw.
++ * The test only calls functions that exist before 0062 and reads stderr, so on a tree without 0062 it builds and FAILS.
++ * The per-draw and per-texture [DSDROP] lines run inside render_frame (a device) and are not covered here.
++ * python3 tools/test_d3d12_drop_logs.py */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_d3d12_backend.c"
++#include <io.h>
++#include <fcntl.h>
++
++u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
++static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); return 0; }
++unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
++u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
++int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
++void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
++u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory write"); }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 0; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
++                            else fprintf(stderr, "ok   %s\n", name); } while (0)
++
++/* Run fn with stderr sent to a file; return what it printed (malloc'd, NUL-terminated). */
++static char* capture_stderr(void (*fn)(void* ctx), void* ctx)
++{
++    char path[] = "drop_logs_stderr.txt";
++    fflush(stderr);
++    const int saved = _dup(2);
++    FILE* f = fopen(path, "wb+");
++    if (!f || saved < 0) { fprintf(stderr, "FAIL fixture: cannot redirect stderr\n"); exit(1); }
++    _dup2(_fileno(f), 2);
++    fn(ctx);
++    fflush(stderr);
++    _dup2(saved, 2); _close(saved);
++    fseek(f, 0, SEEK_END); const long n = ftell(f); fseek(f, 0, SEEK_SET);
++    char* out = (char*)calloc(1, (size_t)n + 1);
++    if (out && n > 0) fread(out, 1, (size_t)n, f);
++    fclose(f); remove(path);
++    return out ? out : (char*)calloc(1, 1);
++}
++static int count_of(const char* hay, const char* needle)
++{
++    int n = 0; for (const char* p = hay; (p = strstr(p, needle)) != NULL; p += strlen(needle)) n++;
++    return n;
++}
++
++static int s_ret;
++static void ds_seventh(void* ctx) { int times = *(int*)ctx; for (int k = 0; k < times; k++) s_ret = off_ds_get(0x0FC00000u, 1024, 1024); }
++static void rt_new(void* ctx) { int times = *(int*)ctx; for (int k = 0; k < times; k++) s_ret = off_rt_get(0x0F800000u, 256, 256, 0x08u); }
++
++int main(void)
++{
++    vm_base = (u8*)calloc(1, 0x1000);
++    uintptr_t fake = 0x20000;
++
++    /* 1. a full depth pool: six surfaces bound this frame */
++    s_d3d.frame_count = 77;
++    for (int i = 0; i < MAX_OFF_DS; i++) {
++        s_d3d.off_ds[i].res = (ID3D12Resource*)(fake += 0x100);
++        s_d3d.off_ds[i].off = 0x0E000000u + (u32)i * 0x400000u; s_d3d.off_ds[i].w = s_d3d.off_ds[i].h = 1024;
++        s_d3d.off_ds[i].last_frame = s_d3d.frame_count;
++    }
++    int once = 1;
++    char* out = capture_stderr(ds_seventh, &once);
++    CHECK(s_ret == -1, "a seventh depth surface with all six bound this frame gets no slot (-1, unchanged)");
++    CHECK(strstr(out, "[DSDROP] pool") && strstr(out, "0x0FC00000") && strstr(out, "0x0E000000") && strstr(out, "0x0F400000"),
++          "... and a [DSDROP] pool line names it and the six slot offsets");
++    free(out);
++
++    /* 3. rate limit: 2000 more attempts print 7 more (to 8) plus #1000 and #2000 */
++    int many = 2000;
++    out = capture_stderr(ds_seventh, &many);
++    const int lines = count_of(out, "[DSDROP] pool");
++    fprintf(stderr, "2000 more full-pool attempts printed %d lines\n", lines);
++    CHECK(lines == 9, "a pool that stays full prints the first 8 and then every 1000th");
++    free(out);
++
++    /* 2. a full colour pool: every slot in use this frame (fake heap handles: the full-pool path never touches them) */
++    s_d3d.rt_rtv_heap = (ID3D12DescriptorHeap*)(fake += 0x100);
++    s_d3d.srv_heap = (ID3D12DescriptorHeap*)(fake += 0x100);
++    for (int i = 0; i < MAX_OFF_RTS; i++) {
++        s_d3d.off_rt[i].res = (ID3D12Resource*)(fake += 0x100);
++        s_d3d.off_rt[i].off = 0x08000000u + (u32)i * 0x10000u; s_d3d.off_rt[i].w = s_d3d.off_rt[i].h = 64;
++        s_d3d.off_rt[i].dxgi = (u32)DXGI_FORMAT_R8G8B8A8_UNORM; s_d3d.off_rt[i].used = 1;
++    }
++    out = capture_stderr(rt_new, &once);
++    CHECK(s_ret == -1, "a new colour target with every slot in use gets no slot (-1, unchanged)");
++    CHECK(strstr(out, "[RTDROP]") && strstr(out, "0x0F800000"), "... and an [RTDROP] line names it");
++    free(out);
++    s_d3d.rt_rtv_heap = NULL; s_d3d.srv_heap = NULL;   /* nothing may Release the fakes */
++    memset(s_d3d.off_rt, 0, sizeof s_d3d.off_rt); memset(s_d3d.off_ds, 0, sizeof s_d3d.off_ds);
++
++    fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++    return failures ? 1 : 0;
++}
+diff --git a/libs/video/tests/test_d3d12_gpu_marks.c b/libs/video/tests/test_d3d12_gpu_marks.c
+new file mode 100644
+index 0000000..e25f5fb
+--- /dev/null
++++ b/libs/video/tests/test_d3d12_gpu_marks.c
+@@ -0,0 +1,104 @@
++/* 9201 (diagnostic): the GPU breadcrumb report, in the default D3D12 backend, no device.
++ *   1. RSX_D3D12_MARKERS: unset or 0 = off, 1 = on.
++ *   2. With the marks the GPU wrote (started batch 7 draw 5, finished batch 7 draw 2), the report names both ops with their
++ *      fragment program, target, format, depth surface and vertex count, and lists the draws in flight (3 and 4).
++ *   3. A depth-copy op and the batch-end marker are named as such; an op of a batch no longer in the history says so.
++ *   4. The report prints once.
++ * The WriteBufferImmediate recording itself needs a device and is not covered here (not run).
++ * python3 tools/test_d3d12_gpu_marks.py */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_d3d12_backend.c"
++#include <io.h>
++
++u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
++static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); return 0; }
++unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
++u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
++int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
++void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
++u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory write"); }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 0; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
++                            else fprintf(stderr, "ok   %s\n", name); } while (0)
++
++static char* capture_stderr(void (*fn)(void))
++{
++    char path[] = "gpu_marks_stderr.txt";
++    fflush(stderr);
++    const int saved = _dup(2);
++    FILE* f = fopen(path, "wb+");
++    if (!f || saved < 0) { fprintf(stderr, "FAIL fixture: cannot redirect stderr\n"); exit(1); }
++    _dup2(_fileno(f), 2);
++    fn();
++    fflush(stderr);
++    _dup2(saved, 2); _close(saved);
++    fseek(f, 0, SEEK_END); const long n = ftell(f); fseek(f, 0, SEEK_SET);
++    char* out = (char*)calloc(1, (size_t)n + 1);
++    if (out && n > 0) fread(out, 1, (size_t)n, f);
++    fclose(f); remove(path);
++    return out ? out : (char*)calloc(1, 1);
++}
++
++static volatile u32 s_fake_marks[4];
++static void report(void) { gpu_marks_report("CreateGraphicsPipelineState"); }
++static void describe_misc(void)
++{
++    gpu_mark_describe("x", 7, 0x8003u);
++    gpu_mark_describe("y", 7, 0xFFFFu);
++    gpu_mark_describe("z", 3, 1u);
++    gpu_mark_describe("w", 0xFFFFFFFFu, 0);
++}
++
++int main(void)
++{
++    vm_base = (u8*)calloc(1, 0x1000);
++    CHECK(gpu_marks_enabled() == 0, "RSX_D3D12_MARKERS unset: off");
++    s_marks_on = -1; _putenv("RSX_D3D12_MARKERS=0");
++    CHECK(gpu_marks_enabled() == 0, "RSX_D3D12_MARKERS=0: off");
++    s_marks_on = -1; _putenv("RSX_D3D12_MARKERS=1");
++    CHECK(gpu_marks_enabled() == 1, "RSX_D3D12_MARKERS=1: on");
++
++    /* the state after a fault in batch 7: started draw 5, finished draw 2 */
++    s_marks_on = 1; s_marks_cpu = s_fake_marks; s_marks_serial = 7;
++    s_fake_marks[0] = 7; s_fake_marks[1] = 5; s_fake_marks[2] = 7; s_fake_marks[3] = 2;
++    for (u32 d = 0; d < 8; d++) {
++        GpuMarkOp* m = &s_marks_ops[7 & 1u][d];
++        m->fp = 0x00A4DE80u + d; m->rt_off = d == 5 ? 0x0E5D0000u : 0; m->rt_fmt = 0x48u; m->zeta = 0x0E5D0000u;
++        m->verts = 100 + d; m->flags = d == 5 ? 1u : 0u;
++    }
++    char* out = capture_stderr(report);
++    fputs(out, stderr);
++    CHECK(strstr(out, "GPU started batch 7 op 0x5, finished batch 7 op 0x2") != NULL, "the report gives the started and finished ops");
++    CHECK(strstr(out, "last finished: batch 7 draw 2: fp 0x00A4DE82 target 0x00000000 fmt 0x48 depth 0x0E5D0000 verts 102") != NULL,
++          "the last finished draw is described");
++    CHECK(strstr(out, "last started: batch 7 draw 5: fp 0x00A4DE85 target 0x0E5D0000 fmt 0x48 depth 0x0E5D0000 verts 105 indexed") != NULL,
++          "the last started draw is described (the faulting one, or the one in flight)");
++    CHECK(strstr(out, "in flight: batch 7 draw 3") && strstr(out, "in flight: batch 7 draw 4") && !strstr(out, "in flight: batch 7 draw 5"),
++          "the draws between them are listed as in flight");
++    free(out);
++    out = capture_stderr(report);
++    CHECK(out[0] == 0, "the report prints once");
++    free(out);
++    out = capture_stderr(describe_misc);
++    fputs(out, stderr);
++    CHECK(strstr(out, "x: batch 7, the depth copy of depth slot 3") && strstr(out, "y: batch 7, its end marker") &&
++          strstr(out, "z: batch 3 op 1 (no longer in the history)") && strstr(out, "w: nothing yet"),
++          "depth copies, the batch end, old batches and an unwritten buffer are named as such");
++    free(out);
++    s_marks_cpu = NULL;
++
++    fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++    return failures ? 1 : 0;
++}
+diff --git a/libs/video/tests/test_d3d12_offrt_kind.c b/libs/video/tests/test_d3d12_offrt_kind.c
+new file mode 100644
+index 0000000..c663f83
+--- /dev/null
++++ b/libs/video/tests/test_d3d12_offrt_kind.c
+@@ -0,0 +1,152 @@
++/* 0061: the float depth copy of a depth surface and the colour target at the same guest offset each keep their own offscreen
++ * slot, in the default D3D12 backend, no device.
++ *
++ * The case is Warhawk's shadow maps (0x0E5D0000, 0x0E9D0000, 1024x1024): each is the colour target (A8R8G8B8 -> R8G8B8A8) of
++ * its own shadow pass and is read as a DEPTH24_D8 texture (0060: an R32_FLOAT copy) later in the same batch. render_frame's
++ * prepass asks for the colour slot (loop 1) and then for the depth copy (loop 2) on every batch. With one slot per offset
++ * (0060, and RSX_DEPTH_COPY_SLOT=0 here) the slot is recreated twice per batch per shadow map, and the colour draws replay into
++ * the R32_FLOAT resource ([VP] target format mismatch, D3D12 ID 613).
++ *   1. Ten frames of that prepass create four slots once (two offsets x two kinds) and recreate nothing; the colour lookup the
++ *      replay uses (off_rt_find) gives the R8G8B8A8 resource, the depth-copy lookup the R32_FLOAT one, in different slots.
++ *   2. Kind selection: DEPTH24_D8 and DEPTH16 binds read the depth copy; an A8R8G8B8 view of a depth surface reads the colour
++ *      image and shares the colour target's slot when the size and format agree (the RSX aliases them: unchanged from 0060).
++ *   3. Conversion bookkeeping per copy: a converted copy is current until its depth surface is written again; the other copy of
++ *      the same surface is not made current by it; a recreated copy and a copy of a recreated depth surface are stale.
++ * "off" (RSX_DEPTH_COPY_SLOT=0) checks that the switch gives back the 0060 behaviour: 2 + 38 creations in ten frames and the
++ * colour lookup ending on the R32_FLOAT resource. Running the default checks with RSX_DEPTH_COPY_SLOT=0 in the environment is
++ * the "without the patch" run: they fail.
++ * python3 tools/test_d3d12_offrt_kind.py */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_d3d12_backend.c"
++
++u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
++static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); return 0; }
++unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
++u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
++int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
++void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
++u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory write"); }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 0; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
++                            else fprintf(stderr, "ok   %s\n", name); } while (0)
++
++/* off_rt_get_kind without the device: the same slot decision (off_rt_choose), creation note and bookkeeping (off_rt_assign);
++ * the resource is a distinct dummy pointer that nothing dereferences. */
++static uintptr_t s_fake_res = 0x10000;
++static int sim_get(u32 off, u32 w, u32 h, u32 rsx_fmt, int kind)
++{
++    const u32 want = (u32)rsx_surface_dxgi(rsx_fmt);
++    int reuse = 0;
++    const int slot = off_rt_choose(off, w, h, want, kind, &reuse);
++    if (slot < 0) return -1;
++    if (reuse) { s_d3d.off_rt[slot].used = 1; return slot; }
++    off_rt_note_create(slot, off, w, h, want, kind);
++    s_fake_res += 0x100;
++    s_d3d.off_rt[slot].res = (ID3D12Resource*)s_fake_res;
++    off_rt_assign(slot, off, w, h, want, kind);
++    return slot;
++}
++
++enum { SHADOW_A = 0x0E5D0000u, SHADOW_B = 0x0E9D0000u };
++#define FMT_DEPTH24_LN 0xB0u   /* DEPTH24_D8 (0x90) with the LN flag, as the game binds it */
++#define FMT_DEPTH16    0x92u
++#define FMT_A8R8G8B8   0x85u
++#define SURF_A8R8G8B8  0x08u   /* colour surface format: R8G8B8A8 */
++#define SURF_X32F      0x0Du   /* the float copy's surface format: R32_FLOAT */
++
++/* One batch of render_frame's prepass for the two shadow maps (lines "Render-to-texture pre-pass"). */
++static void prepass_batch(void)
++{
++    for (int i = 0; i < MAX_OFF_RTS; i++) s_d3d.off_rt[i].used = 0;
++    /* loop 1: the shadow-pass draws, colour target = the shadow surface */
++    sim_get(SHADOW_A, 1024, 1024, SURF_A8R8G8B8, OFFRT_COLOR);
++    sim_get(SHADOW_B, 1024, 1024, SURF_A8R8G8B8, OFFRT_COLOR);
++    /* loop 2: the lit draws read both as DEPTH24_D8 (format and kind exactly as the prepass computes them) */
++    sim_get(SHADOW_A, 1024, 1024, tex_is_depth_fmt(FMT_DEPTH24_LN & 0x9Fu) ? SURF_X32F : SURF_A8R8G8B8, off_rt_kind_for_tex(FMT_DEPTH24_LN));
++    sim_get(SHADOW_B, 1024, 1024, tex_is_depth_fmt(FMT_DEPTH24_LN & 0x9Fu) ? SURF_X32F : SURF_A8R8G8B8, off_rt_kind_for_tex(FMT_DEPTH24_LN));
++}
++
++static void reset_tables(void)
++{
++    memset(s_d3d.off_rt, 0, sizeof s_d3d.off_rt);
++    memset(s_d3d.off_ds, 0, sizeof s_d3d.off_ds);
++    s_offrt_creates = s_offrt_recreates = s_perf_rt_creates = 0;
++}
++
++int main(int argc, char** argv)
++{
++    const int off = argc > 1 && !strcmp(argv[1], "off");
++    if (off) _putenv("RSX_DEPTH_COPY_SLOT=0");
++    vm_base = (u8*)calloc(1, 0x1000);
++    const int kinds = offrt_kinds_on();
++    fprintf(stderr, "mode: %s (RSX_DEPTH_COPY_SLOT %s)\n", off ? "off" : "default", kinds ? "on" : "0");
++
++    /* 1. ten frames of the shadow-map prepass */
++    reset_tables();
++    for (int f = 0; f < 10; f++) prepass_batch();
++    const int ca = off_rt_find(SHADOW_A), cb = off_rt_find(SHADOW_B);
++    const int da = off_rt_find_kind(SHADOW_A, OFFRT_DEPTHF), db = off_rt_find_kind(SHADOW_B, OFFRT_DEPTHF);
++    fprintf(stderr, "ten frames: %u creations, %u recreations; colour slots %d %d, depth-copy slots %d %d\n",
++            s_offrt_creates, s_offrt_recreates, ca, cb, da, db);
++    if (!off) {
++        CHECK(s_offrt_creates == 4u && s_offrt_recreates == 0u, "ten frames of the shadow-map prepass: four creations, no recreation");
++        CHECK(ca >= 0 && s_d3d.off_rt[ca].dxgi == (u32)DXGI_FORMAT_R8G8B8A8_UNORM &&
++              cb >= 0 && s_d3d.off_rt[cb].dxgi == (u32)DXGI_FORMAT_R8G8B8A8_UNORM,
++              "the colour lookup (replay target) holds R8G8B8A8: requested == bound, no ID 613");
++        CHECK(da >= 0 && db >= 0 && da != ca && db != cb &&
++              s_d3d.off_rt[da].dxgi == (u32)DXGI_FORMAT_R32_FLOAT && s_d3d.off_rt[db].dxgi == (u32)DXGI_FORMAT_R32_FLOAT,
++              "the depth copies are R32_FLOAT, each in its own slot");
++    } else {
++        CHECK(s_offrt_creates == 40u && s_offrt_recreates == 38u, "RSX_DEPTH_COPY_SLOT=0: the 0060 ping-pong (2 + 38 creations in ten frames)");
++        CHECK(ca >= 0 && s_d3d.off_rt[ca].dxgi == (u32)DXGI_FORMAT_R32_FLOAT && ca == da,
++              "RSX_DEPTH_COPY_SLOT=0: the colour lookup ends on the R32_FLOAT resource (the ID 613 condition)");
++    }
++
++    /* 2. kind selection and the A8R8G8B8 view */
++    CHECK(off_rt_kind_for_tex(FMT_DEPTH24_LN) == OFFRT_DEPTHF && off_rt_kind_for_tex(FMT_DEPTH16) == OFFRT_DEPTHF,
++          "DEPTH24_D8 and DEPTH16 binds read the depth copy");
++    CHECK(off_rt_kind_for_tex(FMT_A8R8G8B8) == OFFRT_COLOR && off_rt_kind_for_tex(0x91u) == OFFRT_COLOR,
++          "an A8R8G8B8 view (and float depth, not translated) reads the colour image");
++    if (!off) {
++        const u32 before = s_offrt_creates;
++        const int v = sim_get(SHADOW_A, 1024, 1024, SURF_A8R8G8B8, off_rt_kind_for_tex(FMT_A8R8G8B8));
++        CHECK(v == ca && s_offrt_creates == before,
++              "the A8R8G8B8 view of a depth surface shares the colour target's slot (aliasing kept)");
++    }
++
++    /* 3. conversion bookkeeping per copy */
++    if (!off) {
++        reset_tables();
++        prepass_batch();
++        const int c = off_rt_find(SHADOW_A), d = off_rt_find_kind(SHADOW_A, OFFRT_DEPTHF);
++        s_d3d.off_ds[0].res = (ID3D12Resource*)(uintptr_t)0x900000; s_d3d.off_ds[0].off = SHADOW_A;
++        s_d3d.off_ds[0].w = s_d3d.off_ds[0].h = 1024; s_d3d.off_ds[0].gen = 5; s_d3d.off_ds[0].conv_gen = 0xFFFFFFFFu;
++        CHECK(off_rt_copy_stale(d, 0) && off_rt_copy_stale(c, 0), "new copies are stale");
++        off_rt_note_converted(d, 0);
++        CHECK(!off_rt_copy_stale(d, 0), "a converted copy is current");
++        CHECK(off_rt_copy_stale(c, 0), "converting the depth copy does not make the A8R8G8B8 copy current (one record per copy)");
++        s_d3d.off_ds[0].gen++;
++        CHECK(off_rt_copy_stale(d, 0), "a depth write makes the copy stale");
++        off_rt_note_converted(d, 0);
++        sim_get(SHADOW_A, 512, 512, SURF_X32F, OFFRT_DEPTHF);          /* the copy is recreated (size change) */
++        CHECK(off_rt_copy_stale(d, 0), "a recreated copy starts stale (it holds no depth yet)");
++        off_rt_note_converted(d, 0);
++        off_rt_forget_ds(0);                                            /* the depth surface is recreated */
++        CHECK(off_rt_copy_stale(d, 0), "a copy of a recreated depth surface is stale");
++    }
++
++    fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++    return failures ? 1 : 0;
++}
+diff --git a/libs/video/tests/test_d3d12_shader_cache.c b/libs/video/tests/test_d3d12_shader_cache.c
+new file mode 100644
+index 0000000..e4f0087
+--- /dev/null
++++ b/libs/video/tests/test_d3d12_shader_cache.c
+@@ -0,0 +1,98 @@
++/* 0065: the guest-shader disk cache (D3D12_SHADER_CACHE), in the default D3D12 backend, no device (D3DCompile only).
++ *   1. Unset: guest_compile compiles every time and no file is written.
++ *   2. Set, new file: the first compile of a program runs D3DCompile and appends it; the same program again in the run comes
++ *      from memory (same bytes); a different program is compiled.
++ *   3. A new run (shc_close, then the next compile reopens the file): both programs are read and served without D3DCompile.
++ *   4. A damaged file (one byte of the second record's blob flipped): the read stops at it (CRC), the first program is served,
++ *      the second is compiled again, the file is rewritten and the run after reads both again.
++ *   5. A file that is not ours (wrong magic) is replaced, not trusted.
++ * python3 tools/test_d3d12_shader_cache.py */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_d3d12_backend.c"
++
++u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
++static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); return 0; }
++unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
++u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
++int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
++void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
++u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory write"); }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 0; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
++                            else fprintf(stderr, "ok   %s\n", name); } while (0)
++
++static const char* PS_A = "float4 main(float4 p : SV_Position) : SV_Target { return float4(p.x * 0.001, 0.5, 0.25, 1); }";
++static const char* PS_B = "float4 main(float4 p : SV_Position) : SV_Target { return float4(0.75, p.y * 0.002, 0.5, 1); }";
++
++static int compile(const char* src, ID3DBlob** out)
++{
++    ID3DBlob* err = NULL;
++    const HRESULT hr = guest_compile(src, strlen(src), "guest_fp", "ps_5_0", out, &err);
++    if (err) err->lpVtbl->Release(err);
++    return SUCCEEDED(hr) && *out;
++}
++static long file_size(const char* path) { FILE* f = fopen(path, "rb"); if (!f) return -1; fseek(f, 0, SEEK_END); long n = ftell(f); fclose(f); return n; }
++
++int main(void)
++{
++    const char* path = "shader_cache_test.bin";
++    remove(path);
++    ID3DBlob *a1 = NULL, *a2 = NULL, *b1 = NULL, *x = NULL;
++
++    /* 1. unset */
++    u32 c0 = s_shc_compiled;
++    CHECK(compile(PS_A, &x) && compile(PS_A, &x) && s_shc_compiled == c0 + 2 && s_shc_hits == 0 && file_size(path) < 0,
++          "unset: every compile runs D3DCompile, no file");
++    shc_close();
++
++    /* 2. a new file */
++    _putenv("D3D12_SHADER_CACHE=shader_cache_test.bin");
++    c0 = s_shc_compiled; u32 h0 = s_shc_hits;
++    CHECK(compile(PS_A, &a1) && s_shc_compiled == c0 + 1 && file_size(path) > 8, "first compile of a program: D3DCompile, appended");
++    CHECK(compile(PS_A, &a2) && s_shc_compiled == c0 + 1 && s_shc_hits == h0 + 1 &&
++          a2->lpVtbl->GetBufferSize(a2) == a1->lpVtbl->GetBufferSize(a1) &&
++          !memcmp(a2->lpVtbl->GetBufferPointer(a2), a1->lpVtbl->GetBufferPointer(a1), a1->lpVtbl->GetBufferSize(a1)),
++          "the same program again in the run comes from memory, same bytes");
++    CHECK(compile(PS_B, &b1) && s_shc_compiled == c0 + 2, "a different program is compiled");
++    const long full = file_size(path);
++    shc_close();
++
++    /* 3. the next run */
++    c0 = s_shc_compiled; h0 = s_shc_hits;
++    CHECK(compile(PS_A, &x) && compile(PS_B, &x) && s_shc_compiled == c0 && s_shc_hits == h0 + 2 && s_shc_n == 2,
++          "a new run reads both and serves them without D3DCompile");
++    shc_close();
++
++    /* 4. flip one byte inside the second record's blob */
++    { FILE* f = fopen(path, "r+b"); fseek(f, full - 10, SEEK_SET); int ch = fgetc(f); fseek(f, full - 10, SEEK_SET); fputc(ch ^ 0x5A, f); fclose(f); }
++    c0 = s_shc_compiled; h0 = s_shc_hits;
++    CHECK(compile(PS_A, &x) && s_shc_n == 1 && s_shc_hits == h0 + 1, "damaged: the read stops at the bad record, the good one is served");
++    CHECK(compile(PS_B, &x) && s_shc_compiled == c0 + 1, "... the damaged program is compiled again");
++    shc_close();
++    c0 = s_shc_compiled;
++    CHECK(compile(PS_A, &x) && compile(PS_B, &x) && s_shc_compiled == c0 && s_shc_n == 2, "the rewritten file serves both in the next run");
++    shc_close();
++
++    /* 5. not our file */
++    { FILE* f = fopen(path, "wb"); fputs("NOTACACHEFILE", f); fclose(f); }
++    c0 = s_shc_compiled;
++    CHECK(compile(PS_A, &x) && s_shc_compiled == c0 + 1 && s_shc_n == 1, "a foreign file is not trusted: compiled, file replaced");
++    shc_close();
++    { FILE* f = fopen(path, "rb"); char m[8] = {0}; fread(m, 1, 8, f); fclose(f); CHECK(!memcmp(m, "WHSHC001", 8), "... and it now starts with our magic"); }
++    remove(path);
++
++    fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++    return failures ? 1 : 0;
++}
+diff --git a/libs/video/tests/test_d3d12_texslot_drop.c b/libs/video/tests/test_d3d12_texslot_drop.c
+new file mode 100644
+index 0000000..571982f
+--- /dev/null
++++ b/libs/video/tests/test_d3d12_texslot_drop.c
+@@ -0,0 +1,80 @@
++/* 0067: running out of the per-frame texture slots (VP_TEX_SLOTS) is logged, in the default D3D12 backend, no device.
++ * With all 256 slots holding other textures bound this frame, a new texture gets -1 (unchanged: a null view) and one
++ * "[TEXSLOT] drop" line; 2000 more drops print 2 more lines past the first 16 (#1000, #2000). The test calls only functions that
++ * exist before 0067 and reads stderr, so on a tree without 0067 it builds and FAILS. python3 tools/test_d3d12_texslot_drop.py */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_d3d12_backend.c"
++#include <io.h>
++
++u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
++static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); return 0; }
++unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
++u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
++int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
++void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
++u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory write"); }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 0; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
++                            else fprintf(stderr, "ok   %s\n", name); } while (0)
++
++static char* capture_stderr(void (*fn)(void))
++{
++    char path[] = "texslot_stderr.txt";
++    fflush(stderr);
++    const int saved = _dup(2);
++    FILE* f = fopen(path, "wb+");
++    if (!f || saved < 0) { fprintf(stderr, "FAIL fixture: cannot redirect stderr\n"); exit(1); }
++    _dup2(_fileno(f), 2);
++    fn();
++    fflush(stderr);
++    _dup2(saved, 2); _close(saved);
++    fseek(f, 0, SEEK_END); const long n = ftell(f); fseek(f, 0, SEEK_SET);
++    char* out = (char*)calloc(1, (size_t)n + 1);
++    if (out && n > 0) fread(out, 1, (size_t)n, f);
++    fclose(f); remove(path);
++    return out ? out : (char*)calloc(1, 1);
++}
++static int count_of(const char* hay, const char* needle)
++{
++    int n = 0; for (const char* p = hay; (p = strstr(p, needle)) != NULL; p += strlen(needle)) n++;
++    return n;
++}
++static int s_ret;
++static void one(void) { s_ret = vp_upload_tex_slot(0x00800000u, 64, 64, 0x85u | 0x20u, 0, 1, 0, 1); }
++static void many(void) { for (int i = 0; i < 2000; i++) s_ret = vp_upload_tex_slot(0x00800000u, 64, 64, 0x85u | 0x20u, 0, 1, 0, 1); }
++
++int main(void)
++{
++    vm_base = (u8*)calloc(1, 16u << 20);
++    uintptr_t fake = 0x40000;
++    s_d3d.srv_heap = (ID3D12DescriptorHeap*)(fake += 0x100);
++    s_d3d.frame_count = 9;
++    for (int i = 0; i < VP_TEX_SLOTS; i++) {
++        VPTexSlot* t = &s_d3d.vp_tex[i];
++        t->res = (ID3D12Resource*)(fake += 0x100);
++        t->key = t->off = 0x01000000u + (u32)i * 0x4000u; t->w = t->h = 32; t->fmt = 0xA5u; t->depth = 1;
++        t->used = 1; t->last_frame = s_d3d.frame_count;
++    }
++    char* out = capture_stderr(one);
++    CHECK(s_ret == -1, "a new texture with all 256 slots bound this frame gets no slot (-1, unchanged)");
++    CHECK(strstr(out, "[TEXSLOT] drop #1") && strstr(out, "0x00800000 64x64"), "... and a [TEXSLOT] drop line names it");
++    free(out);
++    out = capture_stderr(many);
++    CHECK(count_of(out, "[TEXSLOT] drop") == 17, "2000 more drops: lines #2-#16, #1000 and #2000 only");
++    free(out);
++    s_d3d.srv_heap = NULL; memset(s_d3d.vp_tex, 0, sizeof s_d3d.vp_tex);
++    fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++    return failures ? 1 : 0;
++}
+diff --git a/libs/video/tests/test_d3d12_vb_capacity.c b/libs/video/tests/test_d3d12_vb_capacity.c
+new file mode 100644
+index 0000000..e807edf
+--- /dev/null
++++ b/libs/video/tests/test_d3d12_vb_capacity.c
+@@ -0,0 +1,96 @@
++/* 0066: the per-frame VP vertex buffer's size and the report of uploads it cuts short, in the default D3D12 backend, no device.
++ *   1. RSX_VP_MAX_VERTICES: unset = 1048576 (was a fixed 393216, less than two of Warhawk's views need); a value is taken as given
++ *      within 65536..4194304 and clamped outside it.
++ *   2. With a 65536-vertex buffer (a plain memory stand-in for the mapped one) filled to 6 vertices from its end, a 30-vertex
++ *      triangle list is cut to 6: the cut is counted (1 draw, 24 vertices lost), the next replayed batch prints one [VBFULL]
++ *      line, and a batch without cuts prints nothing.
++ * The allocation fall-back to 393216 needs a device: not covered here (not run).
++ * python3 tools/test_d3d12_vb_capacity.py */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_d3d12_backend.c"
++#include <io.h>
++
++u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
++static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); return 0; }
++unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
++u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
++int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
++void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
++u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory write"); }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 0; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
++                            else fprintf(stderr, "ok   %s\n", name); } while (0)
++
++static char* capture_stderr(void (*fn)(void))
++{
++    char path[] = "vb_capacity_stderr.txt";
++    fflush(stderr);
++    const int saved = _dup(2);
++    FILE* f = fopen(path, "wb+");
++    if (!f || saved < 0) { fprintf(stderr, "FAIL fixture: cannot redirect stderr\n"); exit(1); }
++    _dup2(_fileno(f), 2);
++    fn();
++    fflush(stderr);
++    _dup2(saved, 2); _close(saved);
++    fseek(f, 0, SEEK_END); const long n = ftell(f); fseek(f, 0, SEEK_SET);
++    char* out = (char*)calloc(1, (size_t)n + 1);
++    if (out && n > 0) fread(out, 1, (size_t)n, f);
++    fclose(f); remove(path);
++    return out ? out : (char*)calloc(1, 1);
++}
++static void put_be(u8* p, float f) { u32 w; memcpy(&w, &f, 4); p[0] = (u8)(w >> 24); p[1] = (u8)(w >> 16); p[2] = (u8)(w >> 8); p[3] = (u8)w; }
++static void report(void) { vb_full_frame_report(); }
++
++int main(void)
++{
++    /* 1. the size */
++    s_vp_max_vertices = 0;
++    CHECK(vp_max_vertices() == 1048576u, "unset: 1048576 vertices (was a fixed 393216)");
++    s_vp_max_vertices = 0; _putenv("RSX_VP_MAX_VERTICES=786432");
++    CHECK(vp_max_vertices() == 786432u, "RSX_VP_MAX_VERTICES=786432 is taken as given");
++    s_vp_max_vertices = 0; _putenv("RSX_VP_MAX_VERTICES=1000");
++    CHECK(vp_max_vertices() == 65536u, "below 65536: clamped to 65536");
++    s_vp_max_vertices = 0; _putenv("RSX_VP_MAX_VERTICES=99999999");
++    CHECK(vp_max_vertices() == 4194304u, "above 4194304: clamped");
++
++    /* 2. a cut */
++    s_vp_max_vertices = 0; _putenv("RSX_VP_MAX_VERTICES=65536");
++    const u32 nmax = MAX_VERTICES;
++    u8* vb = (u8*)calloc((size_t)nmax * 2u, 256u);
++    vm_base = (u8*)calloc(1, 4u << 20);
++    const u32 base = 0x1000, stride = 16;
++    for (u32 v = 0; v < 64; v++) { put_be(vm_base + base + v * stride, (float)v); put_be(vm_base + base + v * stride + 4, 1.0f); put_be(vm_base + base + v * stride + 8, 2.0f); }
++    static rsx_state st;
++    st.vertex_attribs[0] = (rsx_vertex_attrib){ 0, base, stride, 3, 2, 0, 1 };
++    st.shader_program = 0x00A4D681u;
++    s_d3d.vp_vb_mapped = vb; s_d3d.vp_parity = 0;
++    s_d3d.vp_vb_offset = (nmax - 6u) * (u32)VP_VERT_STRIDE;
++    const u32 got = upload_tris_vp(&st, 0, 30);
++    fprintf(stderr, "uploaded %u of 30 vertices, cuts %u, lost %llu\n", got, s_vbcut_draws, (unsigned long long)s_vbcut_lost);
++    CHECK(got == 6 && s_vbcut_draws == 1 && s_vbcut_lost == 24 && s_vbcut_first_fp == 0x00A4D681u,
++          "a 30-vertex list with room for 6 is cut to 6 and the cut is counted (24 vertices lost)");
++    char* out = capture_stderr(report);
++    fputs(out, stderr);
++    CHECK(strstr(out, "[VBFULL] batch #1 with a full vertex buffer (65536 vertices): 1 draws cut or dropped, 24 vertices lost, first fp 0x00A4D681") != NULL,
++          "the next replayed batch prints one [VBFULL] line");
++    free(out);
++    out = capture_stderr(report);
++    CHECK(out[0] == 0 && s_vbcut_draws == 0, "a batch without cuts prints nothing");
++    free(out);
++    s_d3d.vp_vb_mapped = NULL;
++
++    fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++    return failures ? 1 : 0;
++}
+diff --git a/libs/video/tests/test_d3d12_vtx_wc.c b/libs/video/tests/test_d3d12_vtx_wc.c
+new file mode 100644
+index 0000000..b0e8c6e
+--- /dev/null
++++ b/libs/video/tests/test_d3d12_vtx_wc.c
+@@ -0,0 +1,103 @@
++/* 0063: read_vp_vertex never reads back the vertex it writes (the output is often the mapped UPLOAD-heap vertex buffer,
++ * write-combined CPU memory, where a read is uncached), in the default D3D12 backend.
++ *   1. The wild-position check still works on the local copy: a NaN position is counted (s_vtx_wild), a sane one is not, and the
++ *      position reaches the output unchanged.
++ *   2. Timing on the default hardware adapter: converting 200k vertices straight into a mapped UPLOAD buffer with VTX_WILD on
++ *      (the default) costs less than 3x the same conversion into ordinary memory. Before 0063 the check read the position back
++ *      from the UPLOAD buffer: about 2.5 us against 33 ns per vertex on the RTX 5090 (75x). SKIP when there is no hardware
++ *      adapter (WARP's upload memory is ordinary memory and shows nothing).
++ * On a tree without 0063 check 2 FAILS. python3 tools/test_d3d12_vtx_wc.py */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_d3d12_backend.c"
++
++u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
++static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); return 0; }
++unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
++u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
++int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
++void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
++u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory write"); }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 0; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
++                            else fprintf(stderr, "ok   %s\n", name); } while (0)
++
++static void put_be(u8* p, float f) { u32 w; memcpy(&w, &f, 4); p[0] = (u8)(w >> 24); p[1] = (u8)(w >> 16); p[2] = (u8)(w >> 8); p[3] = (u8)w; }
++
++int main(void)
++{
++    const u32 nv = 200000, stride = 32, base = 0x100000;
++    vm_base = (u8*)calloc(1, 64u << 20);
++    for (u32 v = 0; v < nv; v++) {
++        const float f[8] = { (float)(v % 1000) * 0.5f, (float)(v / 1000) * 0.25f, -3.0f, 0.0f, 1.0f, 0.0f, 0.5f, 0.5f };
++        for (int k = 0; k < 8; k++) put_be(vm_base + base + v * stride + k * 4, f[k]);
++    }
++    static rsx_state st;
++    for (int i = 0; i < 16; i++) st.vertex_data4f[i][3] = 1.0f;
++    st.vertex_attribs[0] = (rsx_vertex_attrib){ 0, base, stride, 3, 2, 0, 1 };
++    st.vertex_attribs[2] = (rsx_vertex_attrib){ 0, base + 12, stride, 3, 2, 0, 1 };
++    st.vertex_attribs[8] = (rsx_vertex_attrib){ 0, base + 24, stride, 2, 2, 0, 1 };
++
++    /* 1. the check on the local copy */
++    static VPSlot out[16];
++    const u32 before = s_vtx_wild;
++    read_vp_vertex(&st, 7, out);
++    CHECK(s_vtx_wild == before && out[0].v[0] == 3.5f && out[0].v[1] == 0.0f && out[0].v[2] == -3.0f && out[0].v[3] == 1.0f,
++          "a sane position is not counted and reaches the output unchanged");
++    put_be(vm_base + base + 9 * stride, NAN);
++    read_vp_vertex(&st, 9, out);
++    CHECK(s_vtx_wild == before + 1 && out[0].v[0] != out[0].v[0], "a NaN position is still counted (VTX_WILD on) and passed through");
++    put_be(vm_base + base + 9 * stride, 4.5f);
++
++    /* 2. timing into a mapped UPLOAD heap */
++    ID3D12Device* dev = NULL;
++    IDXGIFactory4* fac = NULL; IDXGIAdapter1* ad = NULL; int hw = 0;
++    if (SUCCEEDED(CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&fac))) {
++        for (UINT i = 0; fac->lpVtbl->EnumAdapters1(fac, i, &ad) != DXGI_ERROR_NOT_FOUND; i++) {
++            DXGI_ADAPTER_DESC1 d; ad->lpVtbl->GetDesc1(ad, &d);
++            if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
++                SUCCEEDED(D3D12CreateDevice((IUnknown*)ad, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void**)&dev))) { hw = 1; break; }
++            ad->lpVtbl->Release(ad); ad = NULL;
++        }
++    }
++    if (!hw) {
++        fprintf(stderr, "SKIP timing: no hardware adapter\n");
++    } else {
++        D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
++        D3D12_RESOURCE_DESC rd = {0}; rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = (u64)nv * 256u; rd.Height = 1;
++        rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++        ID3D12Resource* up = NULL; void* mp = NULL; D3D12_RANGE nr = {0, 0};
++        if (FAILED(dev->lpVtbl->CreateCommittedResource(dev, &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
++                &IID_ID3D12Resource, (void**)&up)) || FAILED(up->lpVtbl->Map(up, 0, &nr, &mp))) {
++            fprintf(stderr, "FAIL fixture: no upload buffer\n"); return 1;
++        }
++        VPSlot* vb = (VPSlot*)mp;
++        VPSlot* cached = (VPSlot*)malloc((size_t)nv * 256u);
++        LARGE_INTEGER f, t0, t1, t2;
++        QueryPerformanceFrequency(&f);
++        for (u32 v = 0; v < nv; v++) read_vp_vertex(&st, v, &cached[(u64)v * 16]);   /* warm */
++        QueryPerformanceCounter(&t0);
++        for (u32 v = 0; v < nv; v++) read_vp_vertex(&st, v, &cached[(u64)v * 16]);
++        QueryPerformanceCounter(&t1);
++        for (u32 v = 0; v < nv; v++) read_vp_vertex(&st, v, &vb[(u64)v * 16]);
++        QueryPerformanceCounter(&t2);
++        const double ns_c = (double)(t1.QuadPart - t0.QuadPart) * 1e9 / (double)f.QuadPart / nv;
++        const double ns_u = (double)(t2.QuadPart - t1.QuadPart) * 1e9 / (double)f.QuadPart / nv;
++        fprintf(stderr, "per vertex, VTX_WILD on: %.1f ns into ordinary memory, %.1f ns into the UPLOAD heap (%.1fx)\n", ns_c, ns_u, ns_u / ns_c);
++        CHECK(ns_u < 3.0 * ns_c + 20.0, "converting into the mapped UPLOAD buffer costs about what ordinary memory costs (no read-back)");
++        free(cached);
++    }
++    fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++    return failures ? 1 : 0;
++}
+diff --git a/libs/video/tests/test_d3d12_wb_log.c b/libs/video/tests/test_d3d12_wb_log.c
+new file mode 100644
+index 0000000..9b6b0f9
+--- /dev/null
++++ b/libs/video/tests/test_d3d12_wb_log.c
+@@ -0,0 +1,57 @@
++/* 9202 (diagnostic): the write-back log's helpers, in the default D3D12 backend, no device.
++ *   1. RSX_MAIN_RT_WRITEBACK_LOG: unset = 0 (off), "1" = every frame, "30" = every 30th, negative = off.
++ *   2. rt_wb_stats: channel means and the alpha range of an R8G8B8A8 picture with a padded row pitch (the readback layout).
++ * The line itself is printed from rt_wb_flush, which maps a D3D12 readback buffer (device): not covered here (not run).
++ * python3 tools/test_d3d12_wb_log.py */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_d3d12_backend.c"
++
++u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
++static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); return 0; }
++unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
++u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
++int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
++void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
++u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory write"); }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 0; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
++                            else fprintf(stderr, "ok   %s\n", name); } while (0)
++
++int main(int argc, char** argv)
++{
++    const char* mode = argc > 1 ? argv[1] : "unset";
++    vm_base = (u8*)calloc(1, 0x1000);
++    if (!strcmp(mode, "unset")) CHECK(rt_wb_log_every() == 0, "RSX_MAIN_RT_WRITEBACK_LOG unset: off");
++    if (!strcmp(mode, "30")) { _putenv("RSX_MAIN_RT_WRITEBACK_LOG=30"); CHECK(rt_wb_log_every() == 30, "RSX_MAIN_RT_WRITEBACK_LOG=30: every 30th frame"); }
++    if (!strcmp(mode, "neg")) { _putenv("RSX_MAIN_RT_WRITEBACK_LOG=-4"); CHECK(rt_wb_log_every() == 0, "a negative value: off"); }
++
++    /* a 4x2 picture, row pitch 256 (as the readback layout pads rows to 256 bytes) */
++    static u8 px[256 * 2];
++    for (u32 y = 0; y < 2; y++)
++        for (u32 x = 0; x < 4; x++) {
++            u8* p = px + y * 256 + x * 4;
++            p[0] = (u8)(10 * (x + 1)); p[1] = 100; p[2] = (u8)(y ? 200 : 0); p[3] = (u8)(x == 0 && y == 0 ? 7 : (x == 3 && y == 1 ? 250 : 128));
++        }
++    double mean[4]; u32 amin = 0, amax = 0;
++    rt_wb_stats(px, 4, 2, 256, mean, &amin, &amax);
++    fprintf(stderr, "means %.2f %.2f %.2f %.2f alpha %u..%u\n", mean[0], mean[1], mean[2], mean[3], amin, amax);
++    CHECK(mean[0] == 25.0 && mean[1] == 100.0 && mean[2] == 100.0, "channel means over the picture, ignoring the row padding");
++    CHECK(amin == 7 && amax == 250 && mean[3] == (7.0 + 250.0 + 6 * 128.0) / 8.0, "alpha range and mean");
++    rt_wb_stats(px, 0, 0, 256, mean, &amin, &amax);
++    CHECK(mean[0] == 0.0 && amin == 0 && amax == 0, "an empty picture gives zeros");
++
++    fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++    return failures ? 1 : 0;
++}
+diff --git a/libs/video/tests/test_vertex_data_base.c b/libs/video/tests/test_vertex_data_base.c
+new file mode 100644
+index 0000000..80af4b8
+--- /dev/null
++++ b/libs/video/tests/test_vertex_data_base.c
+@@ -0,0 +1,77 @@
++/* 0068: NV4097_SET_VERTEX_DATA_BASE_OFFSET (0x1738) and NV4097_SET_VERTEX_DATA_BASE_INDEX (0x173C) in the default D3D12 path
++ * (rsx_process_method -> rsx_fetch_attrib, read_guest_index), no device. Uses only entry points that exist before 0068, so on a
++ * tree without it the test builds and FAILS (the methods were dropped and every array was read at its own offset).
++ *   1. Base 0: attribute 0 (float3, stride 16, local offset 0x1000) reads vertex 2 at 0x1020, as before.
++ *   2. Base offset 0x100 written through method 0x1738: vertex 2 is read at 0x1120.
++ *   3. The sum wraps at 2^28 (the draw engine's rule, ps3recomp #504): base 0x10000000 + offset 0x1000 reads local 0x1000.
++ *   4. Base index 5 written through method 0x173C: an indexed draw's raw index 2 fetches vertex 7 (read_guest_index); a base
++ *      index never touches a non-indexed fetch (rsx_fetch_attrib takes the vertex as given).
++ * python3 tools/test_vertex_data_base.py */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_d3d12_backend.c"
++
++u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
++static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); return 0; }
++unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
++u32 cellGcmResolveOffset(u32 offset) { return offset; }
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset; }   /* identity: the test's guest memory is local */
++u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
++int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
++void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
++u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory write"); }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 0; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
++                            else fprintf(stderr, "ok   %s\n", name); } while (0)
++
++static void put_be(u8* p, float f) { u32 w; memcpy(&w, &f, 4); p[0] = (u8)(w >> 24); p[1] = (u8)(w >> 16); p[2] = (u8)(w >> 8); p[3] = (u8)w; }
++
++int main(void)
++{
++    vm_base = (u8*)calloc(1, 1u << 20);
++    /* float x at every 16-byte step from 0x1000: the value says where it was read (0x1000 + 16*k holds k) */
++    for (u32 k = 0; k < 4096; k++) put_be(vm_base + 0x1000 + 16 * k, (float)k);
++    static rsx_state st;
++    rsx_state_init(&st);
++    rsx_process_method(&st, 0x1740, (16u << 8) | (3u << 4) | 2u);   /* attribute 0: float, 3 components, stride 16 */
++    rsx_process_method(&st, 0x1680, 0x00001000u);                   /* attribute 0 offset, local */
++    float v[4];
++
++    rsx_fetch_attrib(&st, 0, 2, v);
++    CHECK(v[0] == 2.0f, "base 0: vertex 2 is read at offset + 2 * stride, as before");
++
++    rsx_process_method(&st, 0x1738, 0x100u);                        /* base offset 0x100 = 16 slots */
++    rsx_fetch_attrib(&st, 0, 2, v);
++    fprintf(stderr, "base offset 0x100: vertex 2 read %g (want 18)\n", v[0]);
++    CHECK(v[0] == 18.0f, "method 0x1738 base offset 0x100 is added to the array offset");
++
++    rsx_process_method(&st, 0x1738, 0x10000000u);                   /* wraps at 2^28 */
++    rsx_fetch_attrib(&st, 0, 2, v);
++    CHECK(v[0] == 2.0f, "base + offset wraps modulo 2^28 (base 0x10000000 reads the plain offset)");
++    rsx_process_method(&st, 0x1738, 0);
++
++    /* base index: a 16-bit index array at 0x80000 holding 2 */
++    vm_base[0x80000] = 0x00; vm_base[0x80001] = 0x02;
++    rsx_process_method(&st, 0x181C, 0x00080000u);                   /* NV4097_SET_INDEX_ARRAY_ADDRESS */
++    rsx_process_method(&st, 0x1820, 0x00000010u);                   /* NV4097_SET_INDEX_ARRAY_DMA: local, 16-bit (type 1 << 4) */
++    CHECK(read_guest_index(&st, 0) == 2u, "base index 0: the raw index");
++    rsx_process_method(&st, 0x173C, 5u);
++    const u32 ix = read_guest_index(&st, 0);
++    rsx_fetch_attrib(&st, 0, ix, v);
++    fprintf(stderr, "base index 5: index %u, x %g (want 7)\n", ix, v[0]);
++    CHECK(ix == 7u && v[0] == 7.0f, "method 0x173C base index 5 is added to an indexed draw's index");
++    rsx_fetch_attrib(&st, 0, 2, v);
++    CHECK(v[0] == 2.0f, "the base index does not move a non-indexed fetch");
++
++    fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++    return failures ? 1 : 0;
++}
+diff --git a/tools/ftrace_report.py b/tools/ftrace_report.py
+index 0560919..47d6cf5 100644
+--- a/tools/ftrace_report.py
++++ b/tools/ftrace_report.py
+@@ -23,7 +23,8 @@ import statistics
+ import sys
+ 
+ (SYSCALL, USLEEP, SPU_WAIT, SPU_BUSY, SEMA, SEMA_GAVEUP, DRAIN, FLIP_FIFO, FLIP_REQ, PRESENT,
+- GPU_ENCODE, GPU_WAIT, READBACK, GPU_EXEC, HLE) = range(1, 16)
++ GPU_ENCODE, GPU_WAIT, READBACK, GPU_EXEC, HLE, DRAIN_LOCK, D3D_FENCE, D3D_PRESENT, D3D_FRAME,
++ D3D_RENDER, D3D_EXEC) = range(1, 22)
+ GPU_WAIT_KIND = {0: "gpu wait (flush)", 1: "gpu wait (present)", 2: "gpu wait (in-flight)"}
+ 
+ SYSCALL_NAMES = {   # runtime/syscalls/lv2_syscall_table.h
+@@ -34,7 +35,9 @@ SYSCALL_NAMES = {   # runtime/syscalls/lv2_syscall_table.h
+ }
+ 
+ 
+-RSX_ROWS = ("acquire wait", "drain", "present", "encode (flush)", "encode (present)",
++RSX_ROWS = ("acquire wait", "drain lock", "drain", "d3d render", "drain walk (drain - render)", "d3d submit",
++            "present", "d3d fence wait", "d3d present",
++            "encode (flush)", "encode (present)",
+             "gpu wait (flush)", "gpu wait (present)", "gpu wait (in-flight)", "readback")
+ 
+ 
+@@ -108,8 +111,18 @@ def main():
+                 spu_img[a] += o
+             elif k in (SEMA, SEMA_GAVEUP):
+                 acc[("rsx", "acquire wait")] += o
++            elif k == DRAIN_LOCK:
++                acc[("rsx", "drain lock")] += o
+             elif k == DRAIN:
+                 acc[("rsx", "drain")] += o
++            elif k == D3D_FENCE:
++                acc[("rsx", "d3d fence wait")] += o
++            elif k == D3D_PRESENT:
++                acc[("rsx", "d3d present")] += o
++            elif k == D3D_RENDER:
++                acc[("rsx", "d3d render")] += o
++            elif k == D3D_EXEC:
++                acc[("rsx", "d3d submit")] += o
+             elif k == PRESENT:
+                 acc[("rsx", "present")] += o
+             elif k == GPU_ENCODE:
+@@ -124,6 +137,7 @@ def main():
+                 ppu[t][(key[2], key[3])].append(acc[key])
+         for sp in spus:
+             spu_busy[sp].append(acc[("spu", sp)])
++        acc[("rsx", "drain walk (drain - render)")] = max(0.0, acc[("rsx", "drain")] - acc[("rsx", "d3d render")])
+         for what in RSX_ROWS:
+             rsx[what].append(acc[("rsx", what)])
+         lo = f0
+@@ -156,6 +170,22 @@ def main():
+     for what in RSX_ROWS:
+         print(f"    {what:20s} {mean(rsx[what]):5.1f}")
+ 
++    # Render serial joins the guest flip count and buffer to the host waits.
++    d3d_frames = {s[1]: (s[2], s[3]) for s in spans if s[0] == D3D_FRAME}
++    d3d_times = collections.defaultdict(lambda: [0.0, 0.0, 0.0, 0.0])
++    slot = {D3D_FENCE: 0, D3D_PRESENT: 1, D3D_EXEC: 2, D3D_RENDER: 3}
++    for k, serial, a, b, t0, t1 in spans:
++        if serial and k in slot:
++            d3d_times[serial][slot[k]] += t1 - t0
++    if d3d_times:
++        print("  Slowest D3D12 rendered batches (host CPU time, ms):")
++        for serial, (fence, present, submit, render) in sorted(
++                d3d_times.items(), key=lambda item: -item[1][3] if item[1][3] else -sum(item[1]))[:8]:
++            guest_flip, buffer_id = d3d_frames.get(serial, (None, None))
++            print(f"    render {serial:6d} guest_flip={guest_flip} buffer={buffer_id} "
++                  f"render={render:.1f} fence={fence:.1f} submit={submit:.1f} present={present:.1f} "
++                  f"other={max(0.0, render - fence - submit - present):.1f}")
++
+     # GPU execution per command buffer (headless commits wait for each one).
+     ex = [s for s in spans if s[0] == GPU_EXEC and flips[0] <= s[5] <= flips[-1]]
+     if ex:
+diff --git a/tools/test_d3d12_cb_wc.py b/tools/test_d3d12_cb_wc.py
+new file mode 100644
+index 0000000..c0cb0d9
+--- /dev/null
++++ b/tools/test_d3d12_cb_wc.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python3
++"""0064: vp_record_cb does not read back the vertex constants it writes into the mapped UPLOAD ring; the timing part needs a hardware adapter (Windows).
++
++Builds libs/video/tests/test_d3d12_cb_wc.c (which includes rsx_d3d12_backend.c) with clang-cl /O2 /Ob1 and runs it. Skips off Windows."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_d3d12_cb_wc.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc or "clang" not in cc.lower():
++        print("SKIP: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 0
++    with tempfile.TemporaryDirectory(prefix="d3d12-cb-wc-") as tmp:
++        exe = Path(tmp) / "test_d3d12_cb_wc.exe"
++        cmd = [cc, "/nologo", "/std:c17", "/O2", "/Ob1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
++               "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
++               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
++               "user32.lib", "gdi32.lib", "ole32.lib"]
++        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        run = subprocess.run([str(exe)], cwd=tmp, capture_output=True, text=True, timeout=120)
++        sys.stderr.write(run.stderr)
++        last = (run.stderr.strip().splitlines() or [""])[-1]
++        if run.returncode:
++            print("FAIL", last)
++            return 1
++        print("PASS constants write-combined", last)
++        return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/test_d3d12_compile_log.py b/tools/test_d3d12_compile_log.py
+new file mode 100644
+index 0000000..2d2ec91
+--- /dev/null
++++ b/tools/test_d3d12_compile_log.py
+@@ -0,0 +1,49 @@
++#!/usr/bin/env python3
++"""9203 (diagnostic): the guest shader compile / pipeline timing log of the D3D12 backend (RSX_COMPILE_LOG_MS); no device (Windows).
++
++Builds libs/video/tests/test_d3d12_compile_log.c (which includes rsx_d3d12_backend.c) with clang-cl and runs it three times: default, "100", "off". Skips off Windows."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_d3d12_compile_log.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc or "clang" not in cc.lower():
++        print("SKIP: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 0
++    with tempfile.TemporaryDirectory(prefix="d3d12-compile-log-") as tmp:
++        exe = Path(tmp) / "test_d3d12_compile_log.exe"
++        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
++               "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
++               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
++               "user32.lib", "gdi32.lib", "ole32.lib"]
++        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        for args in ([], ["100"], ["off"]):
++            run = subprocess.run([str(exe), *args], cwd=tmp, capture_output=True, text=True, timeout=120)
++            sys.stderr.write(run.stderr)
++            last = (run.stderr.strip().splitlines() or [""])[-1]
++            if run.returncode:
++                print("FAIL", args, last)
++                return 1
++            print("PASS compile log", args or "default", last)
++        return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/test_d3d12_drop_logs.py b/tools/test_d3d12_drop_logs.py
+new file mode 100644
+index 0000000..9b91e70
+--- /dev/null
++++ b/tools/test_d3d12_drop_logs.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python3
++"""0062: the D3D12 backend's offscreen depth and colour pools print what they drop ([DSDROP] pool, [RTDROP]), rate-limited; no device (Windows).
++
++Builds libs/video/tests/test_d3d12_drop_logs.c (which includes rsx_d3d12_backend.c) with clang-cl and runs it. Skips off Windows."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_d3d12_drop_logs.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc or "clang" not in cc.lower():
++        print("SKIP: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 0
++    with tempfile.TemporaryDirectory(prefix="d3d12-drop-logs-") as tmp:
++        exe = Path(tmp) / "test_d3d12_drop_logs.exe"
++        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
++               "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
++               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
++               "user32.lib", "gdi32.lib", "ole32.lib"]
++        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        run = subprocess.run([str(exe)], cwd=tmp, capture_output=True, text=True, timeout=120)
++        sys.stderr.write(run.stderr)
++        last = (run.stderr.strip().splitlines() or [""])[-1]
++        if run.returncode:
++            print("FAIL", last)
++            return 1
++        print("PASS drop logs", last)
++        return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/test_d3d12_gpu_marks.py b/tools/test_d3d12_gpu_marks.py
+new file mode 100644
+index 0000000..3cc9720
+--- /dev/null
++++ b/tools/test_d3d12_gpu_marks.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python3
++"""9201 (diagnostic): the GPU breadcrumb report of the D3D12 backend (RSX_D3D12_MARKERS); no device (Windows).
++
++Builds libs/video/tests/test_d3d12_gpu_marks.c (which includes rsx_d3d12_backend.c) with clang-cl and runs it. Skips off Windows."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_d3d12_gpu_marks.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc or "clang" not in cc.lower():
++        print("SKIP: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 0
++    with tempfile.TemporaryDirectory(prefix="d3d12-gpu-marks-") as tmp:
++        exe = Path(tmp) / "test_d3d12_gpu_marks.exe"
++        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
++               "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
++               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
++               "user32.lib", "gdi32.lib", "ole32.lib"]
++        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        run = subprocess.run([str(exe)], cwd=tmp, capture_output=True, text=True, timeout=120)
++        sys.stderr.write(run.stderr)
++        last = (run.stderr.strip().splitlines() or [""])[-1]
++        if run.returncode:
++            print("FAIL", last)
++            return 1
++        print("PASS gpu marks", last)
++        return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/test_d3d12_offrt_kind.py b/tools/test_d3d12_offrt_kind.py
+new file mode 100644
+index 0000000..0c6a787
+--- /dev/null
++++ b/tools/test_d3d12_offrt_kind.py
+@@ -0,0 +1,49 @@
++#!/usr/bin/env python3
++"""0061: the float depth copy and the colour target at one offset keep separate offscreen slots (no per-batch recreation); RSX_DEPTH_COPY_SLOT=0; no device (Windows).
++
++Builds libs/video/tests/test_d3d12_offrt_kind.c (which includes rsx_d3d12_backend.c) with clang-cl and runs it twice: default, and "off" (RSX_DEPTH_COPY_SLOT=0, the 0060 behaviour). Skips off Windows."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_d3d12_offrt_kind.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc or "clang" not in cc.lower():
++        print("SKIP: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 0
++    with tempfile.TemporaryDirectory(prefix="d3d12-offrt-kind-") as tmp:
++        exe = Path(tmp) / "test_d3d12_offrt_kind.exe"
++        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
++               "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
++               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
++               "user32.lib", "gdi32.lib", "ole32.lib"]
++        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        for args in ([], ["off"]):
++            run = subprocess.run([str(exe), *args], cwd=tmp, capture_output=True, text=True, timeout=120)
++            sys.stderr.write(run.stderr)
++            last = (run.stderr.strip().splitlines() or [""])[-1]
++            if run.returncode:
++                print("FAIL", args, last)
++                return 1
++            print("PASS offscreen slot kinds", args or "default", last)
++        return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/test_d3d12_shader_cache.py b/tools/test_d3d12_shader_cache.py
+new file mode 100644
+index 0000000..a49f92e
+--- /dev/null
++++ b/tools/test_d3d12_shader_cache.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python3
++"""0065: the guest-shader disk cache of the D3D12 backend (D3D12_SHADER_CACHE): store, reuse, next run, damaged and foreign files; no device (D3DCompile only, Windows).
++
++Builds libs/video/tests/test_d3d12_shader_cache.c (which includes rsx_d3d12_backend.c) with clang-cl and runs it in a temporary folder. Skips off Windows."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_d3d12_shader_cache.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc or "clang" not in cc.lower():
++        print("SKIP: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 0
++    with tempfile.TemporaryDirectory(prefix="d3d12-shader-cache-") as tmp:
++        exe = Path(tmp) / "test_d3d12_shader_cache.exe"
++        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
++               "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
++               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
++               "user32.lib", "gdi32.lib", "ole32.lib"]
++        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        run = subprocess.run([str(exe)], cwd=tmp, capture_output=True, text=True, timeout=120)
++        sys.stderr.write(run.stderr)
++        last = (run.stderr.strip().splitlines() or [""])[-1]
++        if run.returncode:
++            print("FAIL", last)
++            return 1
++        print("PASS shader cache", last)
++        return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/test_d3d12_texslot_drop.py b/tools/test_d3d12_texslot_drop.py
+new file mode 100644
+index 0000000..0270341
+--- /dev/null
++++ b/tools/test_d3d12_texslot_drop.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python3
++"""0067: running out of the D3D12 backend's per-frame texture slots prints a [TEXSLOT] drop line, rate-limited; no device (Windows).
++
++Builds libs/video/tests/test_d3d12_texslot_drop.c (which includes rsx_d3d12_backend.c) with clang-cl and runs it. Skips off Windows."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_d3d12_texslot_drop.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc or "clang" not in cc.lower():
++        print("SKIP: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 0
++    with tempfile.TemporaryDirectory(prefix="d3d12-texslot-drop-") as tmp:
++        exe = Path(tmp) / "test_d3d12_texslot_drop.exe"
++        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
++               "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
++               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
++               "user32.lib", "gdi32.lib", "ole32.lib"]
++        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        run = subprocess.run([str(exe)], cwd=tmp, capture_output=True, text=True, timeout=120)
++        sys.stderr.write(run.stderr)
++        last = (run.stderr.strip().splitlines() or [""])[-1]
++        if run.returncode:
++            print("FAIL", last)
++            return 1
++        print("PASS texture slot drops", last)
++        return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/test_d3d12_vb_capacity.py b/tools/test_d3d12_vb_capacity.py
+new file mode 100644
+index 0000000..fa06412
+--- /dev/null
++++ b/tools/test_d3d12_vb_capacity.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python3
++"""0066: the per-frame VP vertex buffer size (RSX_VP_MAX_VERTICES, default 1048576) and the [VBFULL] report of uploads it cuts; no device (Windows).
++
++Builds libs/video/tests/test_d3d12_vb_capacity.c (which includes rsx_d3d12_backend.c) with clang-cl and runs it. Skips off Windows."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_d3d12_vb_capacity.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc or "clang" not in cc.lower():
++        print("SKIP: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 0
++    with tempfile.TemporaryDirectory(prefix="d3d12-vb-capacity-") as tmp:
++        exe = Path(tmp) / "test_d3d12_vb_capacity.exe"
++        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
++               "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
++               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
++               "user32.lib", "gdi32.lib", "ole32.lib"]
++        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        run = subprocess.run([str(exe)], cwd=tmp, capture_output=True, text=True, timeout=120)
++        sys.stderr.write(run.stderr)
++        last = (run.stderr.strip().splitlines() or [""])[-1]
++        if run.returncode:
++            print("FAIL", last)
++            return 1
++        print("PASS vertex buffer capacity", last)
++        return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/test_d3d12_vtx_wc.py b/tools/test_d3d12_vtx_wc.py
+new file mode 100644
+index 0000000..6c45c39
+--- /dev/null
++++ b/tools/test_d3d12_vtx_wc.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python3
++"""0063: read_vp_vertex does not read back the vertex it writes into the mapped UPLOAD heap (the wild-position check works on a local copy); the timing part needs a hardware adapter (Windows).
++
++Builds libs/video/tests/test_d3d12_vtx_wc.c (which includes rsx_d3d12_backend.c) with clang-cl /O2 /Ob1 (the game's optimisation) and runs it. Skips off Windows."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_d3d12_vtx_wc.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc or "clang" not in cc.lower():
++        print("SKIP: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 0
++    with tempfile.TemporaryDirectory(prefix="d3d12-vtx-wc-") as tmp:
++        exe = Path(tmp) / "test_d3d12_vtx_wc.exe"
++        cmd = [cc, "/nologo", "/std:c17", "/O2", "/Ob1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
++               "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
++               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
++               "user32.lib", "gdi32.lib", "ole32.lib"]
++        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        run = subprocess.run([str(exe)], cwd=tmp, capture_output=True, text=True, timeout=120)
++        sys.stderr.write(run.stderr)
++        last = (run.stderr.strip().splitlines() or [""])[-1]
++        if run.returncode:
++            print("FAIL", last)
++            return 1
++        print("PASS vertex write-combined", last)
++        return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/test_d3d12_wb_log.py b/tools/test_d3d12_wb_log.py
+new file mode 100644
+index 0000000..b400bba
+--- /dev/null
++++ b/tools/test_d3d12_wb_log.py
+@@ -0,0 +1,49 @@
++#!/usr/bin/env python3
++"""9202 (diagnostic): helpers of the main-memory target write-back log (RSX_MAIN_RT_WRITEBACK_LOG); no device (Windows).
++
++Builds libs/video/tests/test_d3d12_wb_log.c (which includes rsx_d3d12_backend.c) with clang-cl and runs it three times: unset, "30", negative. Skips off Windows."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_d3d12_wb_log.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc or "clang" not in cc.lower():
++        print("SKIP: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 0
++    with tempfile.TemporaryDirectory(prefix="d3d12-wb-log-") as tmp:
++        exe = Path(tmp) / "test_d3d12_wb_log.exe"
++        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
++               "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
++               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
++               "user32.lib", "gdi32.lib", "ole32.lib"]
++        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        for args in ([], ["30"], ["neg"]):
++            run = subprocess.run([str(exe), *args], cwd=tmp, capture_output=True, text=True, timeout=120)
++            sys.stderr.write(run.stderr)
++            last = (run.stderr.strip().splitlines() or [""])[-1]
++            if run.returncode:
++                print("FAIL", args, last)
++                return 1
++            print("PASS write-back log helpers", args or "default", last)
++        return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/test_vertex_data_base.py b/tools/test_vertex_data_base.py
+new file mode 100644
+index 0000000..274c0fb
+--- /dev/null
++++ b/tools/test_vertex_data_base.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python3
++"""0068: NV4097_SET_VERTEX_DATA_BASE_OFFSET / BASE_INDEX in the default D3D12 path (rsx_process_method, rsx_fetch_attrib, read_guest_index); no device (Windows).
++
++Builds libs/video/tests/test_vertex_data_base.c (which includes rsx_d3d12_backend.c) with clang-cl and runs it. Skips off Windows."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_vertex_data_base.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc or "clang" not in cc.lower():
++        print("SKIP: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 0
++    with tempfile.TemporaryDirectory(prefix="vertex-data-base-") as tmp:
++        exe = Path(tmp) / "test_vertex_data_base.exe"
++        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
++               "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
++               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
++               "user32.lib", "gdi32.lib", "ole32.lib"]
++        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        run = subprocess.run([str(exe)], cwd=tmp, capture_output=True, text=True, timeout=120)
++        sys.stderr.write(run.stderr)
++        last = (run.stderr.strip().splitlines() or [""])[-1]
++        if run.returncode:
++            print("FAIL", last)
++            return 1
++        print("PASS vertex data base", last)
++        return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+-- 
+2.54.0.windows.1
+

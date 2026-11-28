@@ -53,3 +53,8 @@ __pycache__/
 # Local secrets and machine settings
 .env
 .claude/settings.local.json
+
+# Editor and tool backups, local tool state, local-only notes
+*.bak-*
+.ai-fleet/
+docs/README-before-github-*.md

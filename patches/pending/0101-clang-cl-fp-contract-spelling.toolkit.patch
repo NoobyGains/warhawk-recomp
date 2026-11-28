@@ -1,0 +1,58 @@
+spu-perf 0101: pass -ffp-contract=off through clang-cl (/clang:-ffp-contract=off)
+
+Tree: TOOLKIT (candidate D:\tmp\integration-20261128\cand\ps3recomp, base fd215f9). git apply --check OK; applies
+alone and before or after 0102. Status: NOT RUN in the game; results-neutral today (no FMA in the target).
+Symptom: integration's cand-build-1.log has 154 x "clang-cl: warning: unknown argument ignored in clang-cl:
+  '-ffp-contract=off'": the runtime's contraction guard (CMakeLists.txt, ps3recomp_runtime PRIVATE flags) and the
+  two SPU float test registrations never reach the compiler under clang-cl.
+Cause: clang-cl does not accept GCC's -ffp-contract spelling; it ignores it and keeps /fp:precise, whose default
+  (-ffp-contract=on) fuses a*b+c into vfmadd as soon as the target has FMA (evidence\clangcl-contract-probe.txt:
+  -mfma alone and "-mfma -ffp-contract=off" both emit vfmadd213ss; "/clang:-ffp-contract=off" emits mulss+addss).
+Fix: PS3RECOMP_FP_CONTRACT_OFF = /clang:-ffp-contract=off when CMAKE_C_COMPILER_FRONTEND_VARIANT is MSVC, else
+  -ffp-contract=off; used for the runtime and the two tests.
+Check: a configured build.ninja shows "/clang:-ffp-contract=off" on runtime TUs and no bare -ffp-contract=off
+  (verified: cfg-all, 0 bare occurrences); compiling runtime TUs (spu_interp.c, rsx_dispatch.c) gives 0
+  "unknown argument" warnings (before: one per TU). Codegen-neutral without FMA (LLVM lowers fmuladd to mul+add).
+Build: rebuilds the runtime library only (ps3recomp_runtime), not the lifted PPU TUs.
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f0a6fcb..cf4fa2e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -396,6 +396,16 @@ endif()
+ # ---------------------------------------------------------------------------
+ # Compiler flags
+ # ---------------------------------------------------------------------------
++# No spontaneous fused multiply-add (below). clang-cl does not take the GCC
++# spelling: it warns "unknown argument ignored in clang-cl: '-ffp-contract=off'"
++# and keeps its /fp:precise default, which fuses a*b+c into one FMA as soon as
++# the target has FMA (-mfma, -march=x86-64-v3, /arch:AVX2). Pass it through
++# the driver to the compiler instead (spu-perf 0101).
++if(CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
++    set(PS3RECOMP_FP_CONTRACT_OFF "/clang:-ffp-contract=off")
++else()
++    set(PS3RECOMP_FP_CONTRACT_OFF "-ffp-contract=off")
++endif()
+ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+     target_compile_options(ps3recomp_runtime PRIVATE
+         -Wall -Wextra -Wno-unused-parameter
+@@ -405,7 +415,7 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+         # result came from separate multiplies and adds; arm64 has FMA in
+         # the base ISA and Clang fuses by default there. A PPC fmadd is
+         # spelt as one where the lifter means one.
+-        -ffp-contract=off
++        ${PS3RECOMP_FP_CONTRACT_OFF}
+         # Explicit, because the per-config defaults cannot be trusted: this
+         # tree's caches carry CMAKE_C_FLAGS_RELEASE="" and CMAKE_CXX_FLAGS_RELEASE="",
+         # and clang-cl with no /O flag compiles at /Od -- a "Release" runtime
+@@ -545,8 +555,8 @@ if(PS3RECOMP_BUILD_TESTS)
+         # On x86 both take the ISA the runtime and lifted code are built for, so the SSE4.1
+         # vector form is the one under test; no contraction, as in the runtime.
+         if(PS3RECOMP_HAS_MSSE41)
+-            target_compile_options(test_spu_float_exact PRIVATE -msse4.1 -ffp-contract=off)
+-            target_compile_options(test_spu_float_vector_scalar PRIVATE -msse4.1 -ffp-contract=off)
++            target_compile_options(test_spu_float_exact PRIVATE -msse4.1 ${PS3RECOMP_FP_CONTRACT_OFF})
++            target_compile_options(test_spu_float_vector_scalar PRIVATE -msse4.1 ${PS3RECOMP_FP_CONTRACT_OFF})
+         endif()
+ 
+         # The interpreter's op/immediate decode at the opcode-width and

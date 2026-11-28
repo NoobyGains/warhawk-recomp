@@ -1,0 +1,145 @@
+
+Symptom: OPTIONAL quality patch (apply after 0090; the lead may decline it). The XInput sticks used a per-axis dead zone: each axis was zeroed on its own below 7849, so a diagonal push with a small component on one axis lost it (x=7000 with y=30000 read as straight up) and the stick felt like it snapped to the cross, which matters for flying a Warhawk. The right stick also used the left stick's dead zone (7849) instead of its own (8689).
+Fix: libs/input/cellPad.c: pad_xinput_stick_to_u8 now takes both axes of a stick and applies a radial dead zone (Microsoft's XInput game controller guide recommends it): a circle of radius 7849 (left) or 8689 (right, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE), and outside it the length of the deflection is rescaled from 0 at the circle's edge to 1 at full travel, the direction kept. A push along one axis gives exactly the value the per-axis rule gave (255 at full right, 1 at full left, 189 at 20000); the output stays 1..255 with 128 at rest (never 127). Y is still inverted by 256 minus the value.
+Check: test_pad_xinput_map mode sticks (20,093 checks): one-axis values unchanged, a first step just outside the circle, the old snap case keeps its x, a diagonal inside the circle is centred, 8300 is live on the left stick and dead on the right, and a sweep of 52 angles by 80 lengths (output inside 1..255, centred inside the zone, direction within about 4.5 degrees, length monotonic). The nine 0090 modes still pass (they now use one axis at a time for the extremes) and so do the four test_pad_second_port modes. With a per-axis gate put back, sticks fails ("x >= 148"). git apply --check passes on the run131 toolkit (the builder's tree) after 0090. NOT RUN: with a real pad; whether the larger right-stick zone changes the feel of the game's camera is a judgement for a run.
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index 6263fee..e7f596b 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -434,7 +434,8 @@ static void pad_poll_keyboard(void)
+ #if PAD_BACKEND_XINPUT
+ 
+ /* Deadzone for analog sticks (same as XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE) */
+-#define PAD_STICK_DEADZONE  7849
++#define PAD_STICK_DEADZONE  7849      /* XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE */
++#define PAD_STICK_DEADZONE_R 8689     /* XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE: the right stick's own */
+ #define PAD_TRIGGER_THRESHOLD 30
+ 
+ /* XInput is resolved at run time. Only XInputGetState and XInputSetState are
+@@ -470,21 +471,31 @@ static int pad_xinput_load(void)
+     return 0;
+ }
+ 
+-static u8 pad_xinput_stick_to_u8(short raw, short deadzone)
++/* One stick, both axes together, with a RADIAL dead zone (patch 0091; Microsoft's XInput guide recommends it): the
++ * dead zone is a circle, and outside it the length of the deflection is rescaled so that it starts from 0 at the
++ * circle's edge and reaches 1 at full travel, with the direction kept. The old per-axis dead zone zeroed the slow axis
++ * of a diagonal push (x=7000 with y=30000 read as straight up), a stick that "snaps to the cross" -- bad for flying.
++ * A push along one axis gives exactly what the per-axis rule gave. Output 0..255, centre 128 (never 127, which aliases
++ * SELECT+START in the digital bits), not yet inverted. */
++static void pad_xinput_stick_to_u8(short rx, short ry, short deadzone, u8* out_x, u8* out_y)
+ {
+-    float normalized;
+-    if (raw > deadzone)
+-        normalized = (float)(raw - deadzone) / (float)(32767 - deadzone);
+-    else if (raw < -deadzone)
+-        normalized = (float)(raw + deadzone) / (float)(32767 - deadzone);
+-    else
+-        normalized = 0.0f;
+-
++    const float x = (float)rx, y = (float)ry;
++    const float mag = sqrtf(x * x + y * y);
++    float nx = 0.0f, ny = 0.0f;
++    if (mag > (float)deadzone) {
++        const float m = mag > 32767.0f ? 32767.0f : mag;
++        const float k = ((m - (float)deadzone) / (float)(32767 - deadzone)) / mag;
++        nx = x * k;
++        ny = y * k;
++    }
+     /* Map -1.0..1.0 to 0..255 with center at 128 */
+-    int val = (int)(normalized * 127.0f) + 128;
+-    if (val < 0) val = 0;
+-    if (val > 255) val = 255;
+-    return (u8)val;
++    int vx = (int)(nx * 127.0f) + 128, vy = (int)(ny * 127.0f) + 128;
++    if (vx < 0) vx = 0;
++    if (vx > 255) vx = 255;
++    if (vy < 0) vy = 0;
++    if (vy > 255) vy = 255;
++    *out_x = (u8)vx;
++    *out_y = (u8)vy;
+ }
+ 
+ /* XInputGetState on a slot with nothing plugged in costs about 140 us (2 us on
+@@ -619,10 +630,15 @@ static void pad_poll_xinput(void)
+          * 128 (256 - x), NOT 255 - x: the latter turns a centered stick into 127,
+          * whose bits (0x7F) alias SELECT+START and can make the guest self-exit.
+          * (via sagemono, PR #42) */
+-        hs->analog_lx = pad_xinput_stick_to_u8(gp->sThumbLX, PAD_STICK_DEADZONE);
+-        hs->analog_ly = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbLY, PAD_STICK_DEADZONE));
+-        hs->analog_rx = pad_xinput_stick_to_u8(gp->sThumbRX, PAD_STICK_DEADZONE);
+-        hs->analog_ry = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbRY, PAD_STICK_DEADZONE));
++        {
++            u8 sx, sy;
++            pad_xinput_stick_to_u8(gp->sThumbLX, gp->sThumbLY, PAD_STICK_DEADZONE, &sx, &sy);
++            hs->analog_lx = sx;
++            hs->analog_ly = (u8)(256 - sy);
++            pad_xinput_stick_to_u8(gp->sThumbRX, gp->sThumbRY, PAD_STICK_DEADZONE_R, &sx, &sy);
++            hs->analog_rx = sx;
++            hs->analog_ry = (u8)(256 - sy);
++        }
+ 
+         /* Triggers */
+         hs->trigger_l2 = gp->bLeftTrigger;
+diff --git a/libs/input/tests/test_pad_xinput_map.c b/libs/input/tests/test_pad_xinput_map.c
+index c91cf07..dc3dcfc 100644
+--- a/libs/input/tests/test_pad_xinput_map.c
++++ b/libs/input/tests/test_pad_xinput_map.c
+@@ -19,6 +19,8 @@
+  *   buttons    every PS3 button from its XInput one, triggers with the threshold, sticks with the dead zone and the
+  *              inverted Y axis, the left stick of a pad on a port not mirroring the d-pad
+  *   keyboard   no pad: the keyboard is player 1 (focused window only); a pad anywhere makes the keyboard stand aside
++ *   sticks     patch 0091: the radial dead zone (a diagonal push keeps both axes, the circle's edge, the right stick's
++ *              own larger zone, direction kept and length monotonic over a sweep of angles and lengths)
+  *
+  *   build_input_test.cmd <tree> test_pad_xinput_map <mode>
+  */
+@@ -315,6 +317,48 @@ int main(int argc, char** argv)
+         key_down_['X'] = 1;
+         next_report(); CHECK(read_pad(0) > 0 && buttons() == CELL_PAD_CTRL_CIRCLE);        /* X = circle on the keyboard */
+     }
++    else if (!strcmp(mode, "sticks")) {
++        plug(0, 0);
++        /* a push along one axis: what the per-axis rule gave (the values the 'buttons' mode checks) */
++        xi_pad[0].sThumbLX = 32767;
++        next_report(); CHECK(read_pad(0) > 0 && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) == 255 && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y) == 128);
++        xi_pad[0].sThumbLX = -32768;
++        next_report(); CHECK(read_pad(0) > 0 && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) == 1);
++        xi_pad[0].sThumbLX = 20000;                                       /* the same value the per-axis rule gave: 189 */
++        next_report(); CHECK(read_pad(0) > 0 && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) == 189);
++        xi_pad[0].sThumbLX = PAD_STICK_DEADZONE + 1;                      /* just outside the circle: a first step, not a jump */
++        next_report(); CHECK(read_pad(0) > 0 && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) <= 129);
++        /* the old snap: x = 7000 (inside the per-axis zone) with y = 30000 keeps its x now */
++        xi_pad[0].sThumbLX = 7000; xi_pad[0].sThumbLY = 30000;
++        next_report(); CHECK(read_pad(0) > 0);
++        CHECK(word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) >= 128 + 20);
++        CHECK(word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y) <= 128 - 60);       /* up is small */
++        /* inside the circle on a diagonal (5000,5000 = 7071 long): centred; at the circle's edge on a diagonal 5600,5600 = 7920: a first step */
++        xi_pad[0].sThumbLX = 5000; xi_pad[0].sThumbLY = 5000;
++        next_report(); CHECK(read_pad(0) > 0 && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) == 128 && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y) == 128);
++        /* the right stick has its own, larger zone (8689): 8300 is dead on it and live on the left stick */
++        xi_pad[0].sThumbLX = 8300; xi_pad[0].sThumbLY = 0; xi_pad[0].sThumbRX = 8300; xi_pad[0].sThumbRY = 0;
++        next_report(); CHECK(read_pad(0) > 0);
++        CHECK(word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) > 128 && word(CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X) == 128);
++        /* a sweep over angles and lengths: the output never leaves 1..255, it is 128 inside the zone, the direction is the
++         * input's (to the rounding of a 255-step range), and the length never shrinks as the input grows along a ray */
++        for (int deg = 0; deg < 360; deg += 7) {
++            double c = cos(deg * 3.14159265358979 / 180.0), s = sin(deg * 3.14159265358979 / 180.0);
++            double prev_len = -1.0;
++            for (int len = 0; len <= 32767; len += 411) {
++                xi_pad[0].sThumbLX = (SHORT)(c * len); xi_pad[0].sThumbLY = (SHORT)(s * len);
++                next_report(); CHECK(read_pad(0) > 0);
++                int ox = (int)word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) - 128;
++                int oy = 128 - (int)word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y);          /* back to XInput's up-is-positive */
++                double ol = sqrt((double)(ox * ox + oy * oy));
++                CHECK(ox >= -127 && ox <= 127 && oy >= -127 && oy <= 127);
++                if (len <= PAD_STICK_DEADZONE) CHECK(ox == 0 && oy == 0);
++                if (ol >= 30.0) CHECK(fabs(atan2((double)oy, (double)ox) - atan2(s * len, c * len)) < 0.08);   /* within about 4.5 degrees */
++                CHECK(ol >= prev_len - 1.5);                                          /* monotonic to the rounding */
++                prev_len = ol;
++            }
++        }
++    }
+     else { CHECK(0); }
+     fprintf(stderr, "test_pad_xinput_map %s: all passed (%d checks)\n", mode, checks);
+     return 0;

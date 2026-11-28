@@ -1,0 +1,435 @@
+
+Symptom: fix-list item "the game picture fills only the top-left two thirds of its window on the 150 percent screen" (runs 140/141). Two separate causes. (1) NOT a game fault: the runner's PNGs are captured by a system-DPI-aware pwsh from a DPI-unaware game window (PS3_WINDOW_DPI=0): GetWindowRect returns the scaled size 1944x1139 but PrintWindow paints the window unscaled (1296x759) in the top-left of that bitmap; run-140-t060.png has its title bar ending at x~1296 of 1944, and a stand-in unaware window reproduced the same 984x599-for-656x399 bitmap on this PC (capture-fix\test-capture.ps1, fixed in the lane's WinShotDpi.cs, not part of this patch). (2) A real, smaller defect found on the way (patch 0022 note: "a windowed mode that keeps the aspect on resize was not done"): the ordinary window is WS_OVERLAPPEDWINDOW with no WM_SIZE handling, the swap chain is 1280x720 with the default DXGI stretch scaling, so a resized or maximised window shows the picture STRETCHED (aspect lost), nothing re-fits after a move to a screen of another DPI (no WM_DPICHANGED), and the client area is exactly 1280x720 only when the window opens on a screen of the system DPI; in an unaware process on a 150 percent 1080p screen the 1296x759 window is 1944x1139 real pixels, bigger than the screen.
+Fix: libs/video/rsx_d3d12_backend.c, windowed mode only (PS3_WINDOW_LETTERBOX=0 restores the old window exactly): the swap chain stays the game's size and is made for a child "view" window (the child that borderless mode already used, now shared through d3d12_make_view_window); the parent is black with WS_CLIPCHILDREN; d3d12_wndproc handles WM_SIZE by re-fitting the child to the largest centred rectangle of the picture's aspect inside the client area (d3d12_layout_view, ps3_window_fit_rect; a minimised 0x0 client keeps the last rectangle), and WM_DPICHANGED by taking the rectangle Windows suggests (Microsoft's high-DPI pattern, https://learn.microsoft.com/en-us/windows/win32/hidpi/wm-dpichanged; a nested WM_DPICHANGED caused by that SetWindowPos is ignored, a known pitfall for windows that straddle two screens) which re-fits through WM_SIZE; d3d12_window_size_to_fit makes the client exactly the render size whatever DPI the window opened at (frame measured from the window itself) and, only with PS3_WINDOW_CLAMP=1, shrinks it at the picture's aspect when the monitor's work area is too small (ps3_window_clamp_client; OFF by default: the client stays exactly 1280x720 and a window that does not fit a small screen extends past it, as the lead asked for stable measurements). No ResizeBuffers, no render-thread or GPU-resource change: a resize never touches a back buffer (the alternative, the Resistance fork's ResizeBuffers plus a letterbox blit pass, is heavier and was not needed). libs/video/window_layout.h: ps3_window_letterbox_wanted, ps3_window_client_usable, ps3_window_clamp_client (pure).
+Check: libs/video/tests/test_window_layout.c: +7,091 checks (29,451 total) for the switch, the usable-client rule, the picture rectangle for 1000x800, 500x900, 1920x969, 3840x2063 clients and a clamp sweep. libs/video/tests/test_window_create.c: new modes letterbox (39 checks on a real window made by create_window: client exactly 1280x720 at 1:1; child is a WS_CHILD of a WS_CLIPCHILDREN parent; after set_client 1000x800 / 500x900 / 1600x900 / 1280x720 the child is the fitted rectangle and inside the client area; minimise keeps a real child rectangle and restore re-fits; a synthetic WM_DPICHANGED rectangle is taken and re-fitted; title text on the parent) and nolbox (10 checks: PS3_WINDOW_LETTERBOX=0 gives no child, no WS_CLIPCHILDREN, WM_DPICHANGED ignored); existing pos (7) and borderless (11, covers the monitor 0.3 s) still pass after the shared child helper. Run on this PC with clang-cl, the window on DISPLAY2, no GPU, not the game (lane pc-shell, 28 Nov 2026). With the re-fit disabled the letterbox test fails ("client 1000x800: child 0,0 1280x720, wanted 0,119 1000x562"). git apply --check passes on the run131 toolkit (the tree the builder replays: pinned d81c393 plus 67 patches, final tree 40d8b6a9) and on the older integration tree (work\port-0150\ps3recomp, 0f21b16); the window tests were also run on the run131 tree. test_window_create letterbox and pos assert per-monitor DPI awareness and an exact 1280x720 client, so they fail by design when PS3_WINDOW_DPI=0 is in the environment (not a regression: unset it to run them). NOT RUN: a swap chain presenting into the child window of an ordinary window with a GPU (borderless mode had the same gap), PrintWindow of such a window, the keyboard in it. Integration: look at (a) the picture appears (not black) and the title-bar FPS still updates, (b) run PNGs from PrintWindow still show the picture through the child, (c) keys still work (the pad code only needs the foreground window to belong to the process), (d) maximise the window once: bars, not stretch. PS3_WINDOW_LETTERBOX=0 is the off switch. The clamp (PS3_WINDOW_CLAMP=1) changes only the window rectangle: the swap chain is created from the game's width and height (init_d3d12: sc_desc.Width/Height = the render size, never the client area) and DXGI stretches it into the child window, so even with the clamp on the render size does not change; screenshot sizes would. With PS3_WINDOW_DPI=0 (the runners' setting) the unaware window is 1944x1139 real pixels on the 150 percent 1080p screen, taller than the screen, so the lead may prefer the default per-monitor DPI-aware window (1296x759, fits).
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index b87469d..2adac33 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -1054,6 +1054,25 @@ static u32    s_lock_n  = 0;
+  * Win32 window
+  * -----------------------------------------------------------------------*/
+ 
++/* Patch 0080, window letterbox. The swap chain stays the game's size (1280x720) and DXGI stretches a flip-model back
++ * buffer to its window, so the picture lives in a child window ("view") that is kept at the largest rectangle of the
++ * picture's aspect inside the parent's client area, centred, the parent being black: a resized, maximised or
++ * DPI-changed window shows bars, not a stretched picture. No ResizeBuffers, no render-thread change: only this window
++ * procedure and create_window touch it. Borderless mode uses the same child and the same fit. */
++static HWND s_win_view;               /* the child window the swap chain is made for; NULL = swap chain on the top-level window */
++static int  s_win_letterbox;          /* windowed letterbox mode is on (PS3_WINDOW_LETTERBOX unset or not 0) */
++static int  s_win_aw = 16, s_win_ah = 9;   /* the picture's aspect: the render size */
++
++static void d3d12_layout_view(HWND parent)
++{
++    RECT c;
++    int x, y, w, h;
++    if (!s_win_view || !GetClientRect(parent, &c)) return;
++    if (!ps3_window_client_usable((int)c.right, (int)c.bottom)) return;   /* minimised: keep the last rectangle */
++    ps3_window_fit_rect(0, 0, (int)c.right, (int)c.bottom, s_win_aw, s_win_ah, &x, &y, &w, &h);
++    SetWindowPos(s_win_view, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
++}
++
+ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+ {
+     switch (msg) {
+@@ -1062,8 +1081,27 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+         DestroyWindow(hwnd);
+         return 0;
+     case WM_DESTROY:
++        s_win_view = NULL;
+         PostQuitMessage(0);
+         return 0;
++    case WM_SIZE:
++        if (s_win_view && wp != SIZE_MINIMIZED) d3d12_layout_view(hwnd);
++        break;
++    case 0x02E0: /* WM_DPICHANGED: moved to a screen of another scale (per-monitor aware windows only). Take the rectangle
++                  * Windows suggests (the same apparent size at the new scale), as Microsoft's high-DPI guide says; the
++                  * resulting WM_SIZE re-fits the picture. A window that straddles two screens can get a second
++                  * WM_DPICHANGED from its own SetWindowPos before the first returns (a known pitfall): that one is ignored. */
++        if (s_win_letterbox && lp) {
++            static int busy;
++            if (!busy) {
++                const RECT* r = (const RECT*)lp;
++                busy = 1;
++                SetWindowPos(hwnd, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
++                busy = 0;
++            }
++            return 0;
++        }
++        break;
+     case WM_KEYDOWN:
+         if (wp == VK_ESCAPE) {
+             s_d3d.window_closed = 1;
+@@ -1081,6 +1119,51 @@ static LRESULT CALLBACK d3d12_view_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARA
+     return DefWindowProcA(hwnd, msg, wp, lp);
+ }
+ 
++/* The picture's child window: registered once, black, transparent to the mouse, at x,y w x h inside parent. */
++static HWND d3d12_make_view_window(HWND parent, int x, int y, int w, int h)
++{
++    WNDCLASSEXA vc = {0};
++    vc.cbSize = sizeof(vc);
++    vc.lpfnWndProc = d3d12_view_wndproc;
++    vc.hInstance = GetModuleHandle(NULL);
++    vc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
++    vc.lpszClassName = "ps3recomp_d3d12_view";
++    RegisterClassExA(&vc);   /* a second call fails harmlessly: the class exists */
++    s_win_view = CreateWindowExA(0, "ps3recomp_d3d12_view", NULL, WS_CHILD | WS_VISIBLE,
++                                 x, y, w, h, parent, NULL, GetModuleHandle(NULL), NULL);
++    return s_win_view;
++}
++
++/* Windowed letterbox mode: make the client area exactly cw x ch real pixels whatever DPI the window opened at
++ * (AdjustWindowRect works at the system DPI; a window that opens on a screen of another scale gets a frame of that
++ * scale, so its client area would not be the render size); with PS3_WINDOW_CLAMP=1 also never larger than the work area. The frame is
++ * measured from the window itself (outer minus client), so no DPI function is needed. */
++static void d3d12_window_size_to_fit(HWND hwnd, int cw, int ch)
++{
++    RECT wr, cr;
++    MONITORINFO mi;
++    HMONITOR mon;
++    int fw, fh, want_w = cw, want_h = ch, ow, oh;
++    if (!GetWindowRect(hwnd, &wr) || !GetClientRect(hwnd, &cr)) return;
++    fw = (int)(wr.right - wr.left) - (int)cr.right;
++    fh = (int)(wr.bottom - wr.top) - (int)cr.bottom;
++    memset(&mi, 0, sizeof mi);
++    mi.cbSize = sizeof mi;
++    mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
++    /* PS3_WINDOW_CLAMP=1 only: shrink the window to the monitor's work area. Off by default, so the client stays exactly the
++     * render size (1280x720) and a window that does not fit a small screen simply extends past it. This changes the window
++     * rectangle only: the swap chain is made from the game's width and height (init_d3d12), never from the client area. */
++    if (ps3_window_parse_flag(getenv("PS3_WINDOW_CLAMP")) && mon && GetMonitorInfoA(mon, &mi))
++        ps3_window_clamp_client(cw, ch, (int)(mi.rcWork.right - mi.rcWork.left) - fw,
++                                (int)(mi.rcWork.bottom - mi.rcWork.top) - fh, s_win_aw, s_win_ah, &want_w, &want_h);
++    ow = want_w + fw;
++    oh = want_h + fh;
++    if (ow != (int)(wr.right - wr.left) || oh != (int)(wr.bottom - wr.top))
++        SetWindowPos(hwnd, NULL, 0, 0, ow, oh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
++    printf("[D3D12] window: letterbox, client %dx%d wanted %dx%d (frame %dx%d, was %dx%d)\n", want_w, want_h, cw, ch, fw, fh,
++           (int)cr.right, (int)cr.bottom);
++}
++
+ /* Per-monitor DPI awareness, so window sizes and positions are real pixels: a DPI-unaware process on a 150 percent
+  * screen is bitmap-scaled by Windows (the 1296x759 frame of a 1280x720 client became 1944x1139, larger than a 1080p
+  * screen). Resolved at run time (SetProcessDpiAwarenessContext is Windows 10 1703 and later) and called before the
+@@ -1108,6 +1191,9 @@ static HWND create_window(u32 width, u32 height, const char* title)
+     const char* ep = getenv("PS3_WINDOW_POS");
+     const char* em = getenv("PS3_WINDOW_MODE");
+     s_new_view_hwnd = NULL;
++    s_win_view = NULL;
++    s_win_aw = (int)width;
++    s_win_ah = (int)height;
+     if (ep && *ep) {
+         has_pos = ps3_window_parse_pos(ep, &px, &py);
+         if (!has_pos) printf("[D3D12] PS3_WINDOW_POS='%s' is not x,y: ignored\n", ep);
+@@ -1116,6 +1202,7 @@ static HWND create_window(u32 width, u32 height, const char* title)
+         mode = ps3_window_parse_mode(em);
+         if (mode < 0) { printf("[D3D12] PS3_WINDOW_MODE='%s' is not windowed or borderless: windowed\n", em); mode = PS3_WINDOW_MODE_WINDOWED; }
+     }
++    s_win_letterbox = mode == PS3_WINDOW_MODE_WINDOWED && ps3_window_letterbox_wanted(getenv("PS3_WINDOW_LETTERBOX"));
+     if (ps3_window_dpi_wanted(getenv("PS3_WINDOW_DPI"))) d3d12_window_dpi_aware();
+     else printf("[D3D12] window: PS3_WINDOW_DPI=0, the process stays DPI-unaware\n");
+ 
+@@ -1126,7 +1213,7 @@ static HWND create_window(u32 width, u32 height, const char* title)
+     wc.hInstance = GetModuleHandle(NULL);
+     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+     wc.lpszClassName = "ps3recomp_d3d12";
+-    if (mode == PS3_WINDOW_MODE_BORDERLESS) wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);   /* the bars */
++    if (mode == PS3_WINDOW_MODE_BORDERLESS || s_win_letterbox) wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);   /* the bars */
+     RegisterClassExA(&wc);
+ 
+     const DWORD style = (mode == PS3_WINDOW_MODE_BORDERLESS) ? WS_POPUP : WS_OVERLAPPEDWINDOW;
+@@ -1138,11 +1225,12 @@ static HWND create_window(u32 width, u32 height, const char* title)
+     HWND hwnd = CreateWindowExA(
+         0, "ps3recomp_d3d12",
+         title ? title : "ps3recomp (D3D12)",
+-        style | (noact || mode == PS3_WINDOW_MODE_BORDERLESS ? 0 : WS_VISIBLE),
++        style | (s_win_letterbox ? WS_CLIPCHILDREN : 0) | (noact || mode == PS3_WINDOW_MODE_BORDERLESS ? 0 : WS_VISIBLE),
+         has_pos ? px : CW_USEDEFAULT, has_pos ? py : CW_USEDEFAULT,
+         wr.right - wr.left, wr.bottom - wr.top,
+         NULL, NULL, GetModuleHandle(NULL), NULL);
+     if (!hwnd) return NULL;
++    if (s_win_letterbox) d3d12_window_size_to_fit(hwnd, (int)width, (int)height);
+ 
+     if (mode == PS3_WINDOW_MODE_BORDERLESS) {
+         /* The monitor the window is on: the one holding PS3_WINDOW_POS when given, else the one it opened on. */
+@@ -1157,15 +1245,7 @@ static HWND create_window(u32 width, u32 height, const char* title)
+             int vx, vy, vw, vh;
+             ps3_window_fit_rect(0, 0, mw, mh, (int)width, (int)height, &vx, &vy, &vw, &vh);
+             SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mw, mh, SWP_NOACTIVATE);
+-            WNDCLASSEXA vc = {0};
+-            vc.cbSize = sizeof(vc);
+-            vc.lpfnWndProc = d3d12_view_wndproc;
+-            vc.hInstance = GetModuleHandle(NULL);
+-            vc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+-            vc.lpszClassName = "ps3recomp_d3d12_view";
+-            RegisterClassExA(&vc);
+-            s_new_view_hwnd = CreateWindowExA(0, "ps3recomp_d3d12_view", NULL, WS_CHILD | WS_VISIBLE,
+-                                              vx, vy, vw, vh, hwnd, NULL, GetModuleHandle(NULL), NULL);
++            s_new_view_hwnd = d3d12_make_view_window(hwnd, vx, vy, vw, vh);
+             printf("[D3D12] window: borderless on monitor %d,%d %dx%d, picture %d,%d %dx%d (%ux%u kept at its aspect)\n",
+                    (int)mi.rcMonitor.left, (int)mi.rcMonitor.top, mw, mh, vx, vy, vw, vh, width, height);
+         } else {
+@@ -1173,16 +1253,25 @@ static HWND create_window(u32 width, u32 height, const char* title)
+         }
+         if (noact) { ShowWindow(hwnd, SW_HIDE); ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
+         else ShowWindow(hwnd, SW_SHOW);
+-    } else if (noact) {
+-        /* Not active: shown without taking the keyboard focus. The first ShowWindow call of a process can have its
+-         * command replaced by the one the launcher gave in STARTUPINFO, so it is spent on SW_HIDE first. */
+-        ShowWindow(hwnd, SW_HIDE);
+-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+-    }
+-    if (has_pos || noact || mode != PS3_WINDOW_MODE_WINDOWED)
+-        printf("[D3D12] window: mode %s, position %s, %s\n",
++    } else {
++        if (s_win_letterbox) {   /* patch 0080: the picture in a child window, fitted to the client area at its aspect */
++            RECT cr;
++            GetClientRect(hwnd, &cr);
++            s_new_view_hwnd = d3d12_make_view_window(hwnd, 0, 0, (int)cr.right, (int)cr.bottom);
++            d3d12_layout_view(hwnd);
++        }
++        if (noact) {
++            /* Not active: shown without taking the keyboard focus. The first ShowWindow call of a process can have its
++             * command replaced by the one the launcher gave in STARTUPINFO, so it is spent on SW_HIDE first. */
++            ShowWindow(hwnd, SW_HIDE);
++            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
++        }
++    }
++    if (has_pos || noact || mode != PS3_WINDOW_MODE_WINDOWED || !s_win_letterbox)
++        printf("[D3D12] window: mode %s, position %s, %s%s\n",
+                mode == PS3_WINDOW_MODE_BORDERLESS ? "borderless" : "windowed",
+-               has_pos ? "given" : "default", noact ? "shown without activation" : "activated");
++               has_pos ? "given" : "default", noact ? "shown without activation" : "activated",
++               mode == PS3_WINDOW_MODE_WINDOWED ? (s_win_letterbox ? ", letterbox on" : ", letterbox off (PS3_WINDOW_LETTERBOX=0)") : "");
+     return hwnd;
+ }
+ 
+diff --git a/libs/video/tests/test_window_create.c b/libs/video/tests/test_window_create.c
+index b29e0b3..e386552 100644
+--- a/libs/video/tests/test_window_create.c
++++ b/libs/video/tests/test_window_create.c
+@@ -12,6 +12,10 @@
+  *                frame at 100 percent)
+  *     borderless PS3_WINDOW_MODE=borderless: WS_POPUP covering the monitor holding x,y, a child window for the
+  *                picture with the 16:9 rectangle (covers the monitor for a few hundred ms: run it by hand)
++ *     letterbox  patch 0080: the ordinary window with its picture child: client exactly 1280x720 at 1:1, then the window
++ *                is resized (taller, narrower, bigger), minimised, given a WM_DPICHANGED rectangle, and after each the
++ *                child is at the 16:9 rectangle of the client area, centred, parent black (about 1 s on screen)
++ *     nolbox     PS3_WINDOW_LETTERBOX=0: the old window: no child, no WS_CLIPCHILDREN, WM_DPICHANGED ignored
+  */
+ #pragma comment(lib, "user32.lib")
+ #pragma comment(lib, "gdi32.lib")
+@@ -23,6 +27,37 @@
+ static int checks;
+ #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAILED line %d: %s\n", __LINE__, #cond); exit(1); } checks++; } while (0)
+ 
++/* the child's rectangle in its parent's client coordinates */
++static RECT child_in_parent(HWND parent, HWND child)
++{
++    RECT rc;
++    GetWindowRect(child, &rc);
++    MapWindowPoints(NULL, parent, (POINT*)&rc, 2);
++    return rc;
++}
++static void set_client(HWND w, int cw, int ch)
++{
++    RECT wr, cr;
++    GetWindowRect(w, &wr);
++    GetClientRect(w, &cr);
++    SetWindowPos(w, NULL, 0, 0, cw + (int)(wr.right - wr.left) - (int)cr.right, ch + (int)(wr.bottom - wr.top) - (int)cr.bottom,
++                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
++}
++/* after a resize to a cw x ch client area: the client area is that size and the child is the fitted rectangle */
++static void expect_view(HWND w, HWND view, int cw, int ch)
++{
++    RECT cr, v = {0};
++    int x, y, fw, fh;
++    GetClientRect(w, &cr);
++    CHECK(cr.right == cw && cr.bottom == ch);
++    v = child_in_parent(w, view);
++    ps3_window_fit_rect(0, 0, cw, ch, 1280, 720, &x, &y, &fw, &fh);
++    if (v.left != x || v.top != y || v.right - v.left != fw || v.bottom - v.top != fh)
++        fprintf(stderr, "client %dx%d: child %ld,%ld %ldx%ld, wanted %d,%d %dx%d\n", cw, ch, v.left, v.top, v.right - v.left, v.bottom - v.top, x, y, fw, fh);
++    CHECK(v.left == x && v.top == y && v.right - v.left == fw && v.bottom - v.top == fh);
++    CHECK(v.left >= 0 && v.top >= 0 && v.right <= cw && v.bottom <= ch);              /* never outside the client area */
++}
++
+ static void pump_for(unsigned ms)
+ {
+     DWORD t0 = GetTickCount();
+@@ -37,12 +72,13 @@ int main(int argc, char** argv)
+ {
+     /* one argument, mode:x:y (the build script passes a single token) */
+     char mode[32] = {0}; int ax = 0, ay = 0;
+-    if (argc < 2 || sscanf(argv[1], "%31[a-z]:%d:%d", mode, &ax, &ay) != 3) { fprintf(stderr, "usage: %s pos|borderless:X:Y\n", argv[0]); return 2; }
++    if (argc < 2 || sscanf(argv[1], "%31[a-z]:%d:%d", mode, &ax, &ay) != 3) { fprintf(stderr, "usage: %s pos|borderless|letterbox|nolbox:X:Y\n", argv[0]); return 2; }
+     char posbuf[64];
+     snprintf(posbuf, sizeof posbuf, "%d,%d", ax, ay);
+     _putenv_s("PS3_WINDOW_POS", posbuf);
+     _putenv_s("PS3_WINDOW_NOACTIVATE", "1");
+     if (!strcmp(mode, "borderless")) _putenv_s("PS3_WINDOW_MODE", "borderless");
++    if (!strcmp(mode, "nolbox")) _putenv_s("PS3_WINDOW_LETTERBOX", "0");
+ 
+     HWND fg_before = GetForegroundWindow();
+     HWND w = create_window(1280, 720, "test_window_create");
+@@ -86,6 +122,59 @@ int main(int argc, char** argv)
+         same_fn same = u ? (same_fn)(void (*)(void))GetProcAddress(u, "AreDpiAwarenessContextsEqual") : NULL;
+         if (gt && same) CHECK(same(gt(), (HANDLE)(intptr_t)-4));
+     }
++    if (!strcmp(mode, "letterbox")) {
++        HWND view = s_new_view_hwnd;
++        CHECK(view != NULL && view == s_win_view && GetParent(view) == w);
++        CHECK((GetWindowLongA(view, GWL_STYLE) & WS_CHILD) != 0);
++        CHECK((GetWindowLongA(w, GWL_STYLE) & WS_CLIPCHILDREN) != 0);              /* the parent never paints over the picture */
++        expect_view(w, view, 1280, 720);                                           /* default: the child is the whole client area, 1:1 */
++        { RECT v = child_in_parent(w, view); CHECK(v.left == 0 && v.top == 0 && v.right == 1280 && v.bottom == 720); }
++        set_client(w, 1000, 800); expect_view(w, view, 1000, 800);                 /* taller than 16:9: bars above and below */
++        { RECT v = child_in_parent(w, view); CHECK(v.top == 119 && v.bottom - v.top == 562); }
++        set_client(w, 500, 900); expect_view(w, view, 500, 900);                   /* narrow */
++        set_client(w, 1600, 900); expect_view(w, view, 1600, 900);                 /* bigger, same aspect: fills it */
++        { RECT v = child_in_parent(w, view); CHECK(v.left == 0 && v.top == 0 && v.right == 1600 && v.bottom == 900); }
++        set_client(w, 1280, 720); expect_view(w, view, 1280, 720);
++        {   /* minimised: the client area is 0x0; the child keeps a real rectangle and is not collapsed */
++            RECT after;
++            ShowWindow(w, SW_MINIMIZE);
++            pump_for(50);
++            after = child_in_parent(w, view);
++            CHECK(IsIconic(w));
++            CHECK(after.right - after.left > 0 && after.bottom - after.top > 0);
++            ShowWindow(w, SW_SHOWNOACTIVATE);
++            pump_for(50);
++            CHECK(!IsIconic(w));
++            { RECT cr; GetClientRect(w, &cr); expect_view(w, view, (int)cr.right, (int)cr.bottom); }
++        }
++        {   /* WM_DPICHANGED: the window takes the rectangle Windows suggests, and the picture is re-fitted to it */
++            RECT now, want;
++            GetWindowRect(w, &now);
++            want = now;
++            want.right = want.left + 900;
++            want.bottom = want.top + 600;
++            SendMessageA(w, 0x02E0, MAKEWPARAM(144, 144), (LPARAM)&want);
++            { RECT got, cr; GetWindowRect(w, &got);
++              CHECK(got.right - got.left == 900 && got.bottom - got.top == 600);
++              GetClientRect(w, &cr); expect_view(w, view, (int)cr.right, (int)cr.bottom); }
++        }
++        {   /* the title bar text is on the parent, as before */
++            char t[64];
++            GetWindowTextA(w, t, sizeof t);
++            CHECK(!strcmp(t, "test_window_create"));
++        }
++    }
++    if (!strcmp(mode, "nolbox")) {
++        RECT now, want;
++        CHECK(s_new_view_hwnd == NULL && s_win_view == NULL && s_win_letterbox == 0);
++        CHECK((GetWindowLongA(w, GWL_STYLE) & WS_CLIPCHILDREN) == 0);
++        GetWindowRect(w, &now);
++        want = now;
++        want.right = want.left + 900;
++        want.bottom = want.top + 600;
++        SendMessageA(w, 0x02E0, MAKEWPARAM(144, 144), (LPARAM)&want);                /* ignored: the old window */
++        { RECT got; GetWindowRect(w, &got); CHECK(got.right - got.left == now.right - now.left && got.bottom - got.top == now.bottom - now.top); }
++    }
+     pump_for(300);                                                                   /* visible for a moment, then gone */
+     DestroyWindow(w);
+     pump_for(50);
+diff --git a/libs/video/tests/test_window_layout.c b/libs/video/tests/test_window_layout.c
+index bca553d..ff1e9f6 100644
+--- a/libs/video/tests/test_window_layout.c
++++ b/libs/video/tests/test_window_layout.c
+@@ -105,6 +105,40 @@ int main(void)
+     CHECK(ps3_window_dpi_wanted("0") == 0);
+     CHECK(ps3_window_dpi_wanted("00") == 1);
+     CHECK(ps3_window_dpi_wanted("off") == 1);
++    /* PS3_WINDOW_LETTERBOX (patch 0080): on unless exactly "0" */
++    CHECK(ps3_window_letterbox_wanted(NULL) == 1);
++    CHECK(ps3_window_letterbox_wanted("") == 1);
++    CHECK(ps3_window_letterbox_wanted("1") == 1);
++    CHECK(ps3_window_letterbox_wanted("0") == 0);
++    CHECK(ps3_window_letterbox_wanted("00") == 1);
++    CHECK(ps3_window_letterbox_wanted("off") == 1);
++    /* a client area worth re-fitting: a minimised window has a 0x0 client area and keeps its last picture rectangle */
++    CHECK(ps3_window_client_usable(1280, 720) == 1 && ps3_window_client_usable(1, 1) == 1);
++    CHECK(ps3_window_client_usable(0, 0) == 0 && ps3_window_client_usable(0, 720) == 0 && ps3_window_client_usable(1280, 0) == 0);
++    CHECK(ps3_window_client_usable(-5, 720) == 0);
++    /* the picture rectangle inside a resized client area (the aspect is that of the render size, 1280x720) */
++    fit(0, 0, 1280, 720, 1280, 720, 0, 0, 1280, 720);        /* the default window: 1:1, no scaling, no bars */
++    fit(0, 0, 1000, 800, 1280, 720, 0, 119, 1000, 562);      /* taller than 16:9: bars above and below */
++    fit(0, 0, 500, 900, 1280, 720, 0, 309, 500, 281);        /* a narrow window */
++    fit(0, 0, 1920, 969, 1280, 720, 99, 0, 1722, 969);      /* a maximised window on a 1080p screen (client 1920x969): bars at the sides */
++    fit(0, 0, 3840, 2063, 1280, 720, 86, 0, 3667, 2063);     /* ... and on a 4K screen */
++    /* the size a window may have on a small screen: it shrinks to fit at the picture's aspect, never grows */
++    { int w, h;
++      ps3_window_clamp_client(1280, 720, 1904, 993, 1280, 720, &w, &h); CHECK(w == 1280 && h == 720);   /* fits: unchanged */
++      ps3_window_clamp_client(1280, 720, 1280, 720, 1280, 720, &w, &h); CHECK(w == 1280 && h == 720);   /* exactly fits */
++      ps3_window_clamp_client(1280, 720, 1350, 700, 1280, 720, &w, &h); CHECK(w == 1244 && h == 700);   /* too short: scaled down at 16:9 */
++      ps3_window_clamp_client(1280, 720, 1000, 900, 1280, 720, &w, &h); CHECK(w == 1000 && h == 562);   /* too narrow */
++      ps3_window_clamp_client(1280, 720, 0, 500, 1280, 720, &w, &h); CHECK(w == 1280 && h == 720);      /* no usable area known: unchanged */
++      ps3_window_clamp_client(1280, 720, 1000, 900, 0, 0, &w, &h); CHECK(w == 1280 && h == 720);        /* no aspect known: unchanged */
++      ps3_window_clamp_client(1280, 720, 1, 1, 1280, 720, &w, &h); CHECK(w == 1 && h == 1);             /* never a zero size */
++      ps3_window_clamp_client(0, 0, 100, 100, 16, 9, &w, &h); CHECK(w == 1 && h == 1);
++      for (int aw = 100; aw <= 4000; aw += 53)                                                          /* a sweep: never larger than wanted or than avail, aspect kept to a pixel */
++          for (int ah = 100; ah <= 2400; ah += 61) {
++              ps3_window_clamp_client(1280, 720, aw, ah, 1280, 720, &w, &h);
++              CHECK(w <= 1280 && h <= 720 && w >= 1 && h >= 1);
++              if (aw >= 1280 && ah >= 720) CHECK(w == 1280 && h == 720);
++              else { CHECK(w <= aw && h <= ah); CHECK(abs(w * 9 - h * 16) <= 16); }
++          } }
+     printf("test_window_layout: all passed (%d checks)\n", checks);
+     return 0;
+ }
+diff --git a/libs/video/window_layout.h b/libs/video/window_layout.h
+index f57d085..f89c347 100644
+--- a/libs/video/window_layout.h
++++ b/libs/video/window_layout.h
+@@ -6,6 +6,10 @@
+  *   PS3_WINDOW_NOACTIVATE=1     show the window without taking the keyboard focus (test runs)
+  *   PS3_WINDOW_MODE=borderless  a borderless window covering the monitor, the picture scaled to fit with the
+  *                               aspect kept (the rest black); windowed (the default) is unchanged
++ *   PS3_WINDOW_LETTERBOX=0      patch 0080: the ordinary window keeps the picture's aspect when it is resized, maximised
++ *                               or moved to a screen of another DPI (black bars), instead of letting DXGI stretch it;
++ *                               0 restores the old top-level swap chain
++ *   PS3_WINDOW_CLAMP=1          also shrink the window (at the picture's aspect) to the monitor's work area; off by default
+  */
+ #ifndef PS3RECOMP_WINDOW_LAYOUT_H
+ #define PS3RECOMP_WINDOW_LAYOUT_H
+@@ -102,6 +106,39 @@ static inline int ps3_window_fit_rect(int mon_left, int mon_top, int mon_w, int
+     return ok;
+ }
+ 
++/* PS3_WINDOW_LETTERBOX (patch 0080): the ordinary window shows the picture in a child window that is re-fitted to the
++ * client area at the picture's aspect whenever the window is resized, so a resized, maximised or DPI-changed window
++ * is letterboxed, not stretched. On unless the value is exactly "0". */
++static inline int ps3_window_letterbox_wanted(const char* s)
++{
++    return !(s && s[0] == '0' && s[1] == '\0');
++}
++
++/* A client area worth re-fitting to: not a minimised window (0x0 client) and not a degenerate size. */
++static inline int ps3_window_client_usable(int client_w, int client_h)
++{
++    return client_w >= 1 && client_h >= 1;
++}
++
++/* The client size the window may have on a monitor whose usable area (work area minus the window frame) is avail_w x
++ * avail_h: the wanted size when it fits, else the largest rectangle of aspect aw:ah that does. Never larger than
++ * wanted (it only shrinks), always at least 1x1. A degenerate avail or aspect leaves the wanted size. */
++static inline void ps3_window_clamp_client(int want_w, int want_h, int avail_w, int avail_h, int aw, int ah,
++                                           int* out_w, int* out_h)
++{
++    int w = want_w, h = want_h;
++    if (avail_w > 0 && avail_h > 0 && aw > 0 && ah > 0 && (want_w > avail_w || want_h > avail_h)) {
++        int x, y;
++        ps3_window_fit_rect(0, 0, avail_w, avail_h, aw, ah, &x, &y, &w, &h);
++        if (w > want_w) w = want_w;
++        if (h > want_h) h = want_h;
++    }
++    if (w < 1) w = 1;
++    if (h < 1) h = 1;
++    if (out_w) *out_w = w;
++    if (out_h) *out_h = h;
++}
++
+ #ifdef __cplusplus
+ }
+ #endif

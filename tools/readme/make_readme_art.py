@@ -242,13 +242,13 @@ def progress_card(data, frac, overall, theme):
     defs = [bar_gradient("pbar", X0, X1), bar_gradient("pnum", 40, 300), shimmer_def("pshim")]
     b = [f'<rect x="1" y="1" width="{W - 2}" height="{H - 2}" rx="24" fill="{t["card"]}" stroke="{t["border"]}" stroke-width="2"/>',
          text(40, 54, "OVERALL PROGRESS · TO EVERY MAP AND MODE", 15, t["eyebrow"], 700, spacing=2),
-         text(36, 162, pct(overall / 100), 104, "url(#pnum)", 800),
-         text(42, 196, f'Updated {data["updated"]}', 16, t["sub"], 500)]
-    tile_w, gap, tx = 150, 13, 521
+         text(36, 166, pct(overall / 100), 96, "url(#pnum)", 800),
+         text(42, 210, f'Updated {data["updated"]}', 16, t["sub"], 500)]
+    tile_w, gap, tx = 168, 8, 464
     for st in data["stats"][:4]:
         b.append(f'<rect x="{tx}" y="80" width="{tile_w}" height="104" rx="16" fill="{t["tile"]}"/>')
-        b.append(text(tx + 18, 128, st["value"], 27, t["text"], 800))
-        b.append(text(tx + 18, 160, st["label"], 14, t["sub"], 500))
+        b.append(text(tx + 16, 128, st["value"], 27, t["text"], 800))
+        b.append(text(tx + 16, 160, st["label"], 13, t["sub"], 500))
         tx += tile_w + gap
     b.append(f'<rect x="{X0}" y="222" width="{BW}" height="28" rx="14" fill="{t["track"]}"/>')
     b.append(f'<rect x="{X0}" y="222" width="{fill_w:.1f}" height="28" rx="14" fill="url(#pbar)"/>')
@@ -263,9 +263,9 @@ def progress_card(data, frac, overall, theme):
         mid = X0 + BW * (start + st["weight"] / 2) / 100
         done = frac[st["key"]] >= 1.0
         label = ("✓ " if done else "") + st["short"]
-        b.append(text(round(mid, 1), 286, label, 15, t["text"] if frac[st["key"]] > 0 else t["sub"],
+        b.append(text(round(mid, 1), 286, label, 14, t["text"] if frac[st["key"]] > 0 else t["sub"],
                       700 if 0 < frac[st["key"]] < 1 else 500, "middle"))
-        b.append(text(round(mid, 1), 308, f'{st["weight"]}% · {pct(frac[st["key"]])} done', 13, t["sub"], 400, "middle"))
+        b.append(text(round(mid, 1), 307, f'{pct(frac[st["key"]])} done', 13, t["sub"], 400, "middle"))
     return svg(W, H, "".join(b), f"Overall progress {pct(overall / 100)}", "".join(defs))
 
 
@@ -391,6 +391,39 @@ def replace_block(readme, name, content):
     return pattern.sub(lambda _m: f"{start}\n{content}\n{end}", readme)
 
 
+# ----------------------------------------------------------------------------- header raster
+
+BROWSERS = [r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "/usr/bin/google-chrome", "/usr/bin/chromium", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
+
+
+def rasterize_hero():
+    """Bake hero.svg into hero.webp at 2x with a headless Chromium browser (fonts fixed, no SVG security-policy surprises).
+    Needs Edge or Chrome, plus Pillow for the WebP step; without them the old hero.webp is kept and a note is printed."""
+    import shutil, subprocess, tempfile
+    exe = next((b for b in BROWSERS if Path(b).exists()), None) or shutil.which("msedge") or shutil.which("chrome")
+    try:
+        from PIL import Image
+    except ImportError:
+        Image = None
+    if not exe or Image is None:
+        print("  note: hero.webp NOT refreshed (needs Edge/Chrome and Pillow); the README shows the previous one")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        png = Path(tmp) / "hero.png"
+        subprocess.run([exe, "--headless=new", "--disable-gpu", "--hide-scrollbars", f"--user-data-dir={tmp}/profile",
+                        "--window-size=1200,480", "--force-device-scale-factor=2", "--default-background-color=00000000",
+                        f"--screenshot={png}", (OUT / "hero.svg").resolve().as_uri()],
+                       check=True, capture_output=True, timeout=120)
+        im = Image.open(png).convert("RGBA")
+        if im.size != (2400, 960):
+            raise SystemExit(f"header raster has size {im.size}, expected (2400, 960)")
+        im.save(OUT / "hero.webp", "WEBP", quality=90, method=6)
+    print(f"  wrote docs/readme/hero.webp ({(OUT / 'hero.webp').stat().st_size:,} bytes, 2400x960)")
+
+
 def main():
     data = json.loads(DATA.read_text(encoding="utf-8"))
     frac, overall = compute(data)
@@ -409,6 +442,7 @@ def main():
     for name, content in files.items():
         (OUT / name).write_text(content, encoding="utf-8", newline="\n")
         print(f"  wrote docs/readme/{name} ({len(content):,} bytes)")
+    rasterize_hero()
     readme = README.read_text(encoding="utf-8")
     readme = replace_block(readme, "CHANGES", changes_block(data))
     readme = replace_block(readme, "CHECKLISTS", checklists_block(data, frac))

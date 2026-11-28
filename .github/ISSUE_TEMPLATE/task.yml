@@ -1,0 +1,50 @@
+name: Take on or propose a task
+description: Claim a piece of work on one system, or propose a new one.
+title: "[task] "
+labels: ["task", "needs triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Read CONTRIBUTING.md first, especially the rules about game material and GPL code. Check the open issues so two people do not do the same work.
+  - type: dropdown
+    id: area
+    attributes:
+      label: System
+      options:
+        - Graphics (renderer)
+        - SPU jobs
+        - PPU code or lifter
+        - Audio
+        - Controllers
+        - Networking
+        - Performance
+        - Launcher, builder or window
+        - Test harness
+        - Reverse-engineering notes
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What will be true when this is done, and how anyone can check it.
+    validations:
+      required: true
+  - type: textarea
+    id: approach
+    attributes:
+      label: Evidence and approach
+      description: What you know so far (log lines, captures, notes in kb/) and how you plan to do it.
+  - type: input
+    id: patch
+    attributes:
+      label: Patch number you claim
+      description: Fixes from 0130 upward, diagnostics from 9207 upward. Leave empty if no patch is needed.
+  - type: checkboxes
+    id: game
+    attributes:
+      label: Needs the game?
+      options:
+        - label: This task needs a copy of the game to test.

@@ -1,0 +1,92 @@
+name: Bug report
+description: Something in the native port looks, sounds or behaves wrong.
+title: "[bug] "
+labels: ["bug", "needs triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please never attach game files or anything generated from them (lifted or decompiled code, extracted assets, saves, shader dumps). Screenshots of your own runs are welcome.
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Before you file
+      options:
+        - label: I tested with my own legally owned copy of the game (EU disc BCES00008 with update 01.50).
+          required: true
+        - label: This report contains no game files or anything generated from them.
+          required: true
+  - type: input
+    id: build
+    attributes:
+      label: Build
+      description: The SHA-256 from BUILD.txt or of WarhawkRecomp.exe (the first 12 characters are enough), or the patch list you built with.
+      placeholder: 115CF8C9C3E9
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which system looks responsible?
+      options:
+        - Graphics (renderer)
+        - SPU jobs
+        - PPU code or lifter
+        - Audio
+        - Controllers
+        - Networking
+        - Performance
+        - Launcher, builder or window
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU, driver and CPU
+      placeholder: RTX 4070, driver 621.01, Ryzen 7 7800X3D
+    validations:
+      required: true
+  - type: dropdown
+    id: windows
+    attributes:
+      label: Windows version
+      options:
+        - Windows 11
+        - Windows 10
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you saw or heard, and when (menu, map, mode, number of players, minutes in).
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start play.cmd
+        2. Local Games, Island Outpost, Team Death Match, two players
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What the real game does
+      description: How it looks or behaves on a PS3 or in RPCS3, if you know. A comparison screenshot helps a lot.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log lines
+      description: The relevant lines from logs\play-last.log (around the problem, not the whole file).
+      render: shell
+  - type: textarea
+    id: shots
+    attributes:
+      label: Screenshots
+      description: Drag images here.

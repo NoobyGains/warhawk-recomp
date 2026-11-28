@@ -1,0 +1,599 @@
+From 531e48a325f78d2755c0fd0d488b0325d1568bb7 Mon Sep 17 00:00:00 2001
+From: integration <integration@local>
+Date: Sat, 28 Nov 2026 12:49:34 +0000
+Subject: [PATCH 04/15] pc-shell 0090 (rebased)
+
+---
+ libs/input/cellPad.c                    | 155 +++++++++---
+ libs/input/tests/test_pad_second_port.c |  22 +-
+ libs/input/tests/test_pad_xinput_map.c  | 321 ++++++++++++++++++++++++
+ 3 files changed, 453 insertions(+), 45 deletions(-)
+ create mode 100644 libs/input/tests/test_pad_xinput_map.c
+
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index 3c8ff3a..6263fee 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -494,30 +494,104 @@ static u8 pad_xinput_stick_to_u8(short raw, short deadzone)
+  * soon a pad plugged in there is seen; the slots are staggered so one poll
+  * never pays for all of them. */
+ #define PAD_EMPTY_RECHECK_MS 1000
+-static unsigned long long s_pad_empty_until[PAD_MAX_HOST_PORTS];
++static unsigned long long s_pad_empty_until[PAD_MAX_HOST_PORTS];   /* per XInput SLOT */
++
++/* Which PS3 port an XInput slot feeds (patch 0090). Windows hands out XInput slots in the order pads are switched on
++ * (lowest free one), it does not know players. "Slot n is port n" therefore put a lone pad that landed on slot 1 or 2
++ * on player 2 or 3 and left player 1 on the keyboard. Now a pad takes the lowest free PS3 port when it appears and
++ * keeps it until it is unplugged, so unplugging player 1 in a match never moves player 2, and with the usual slots 0
++ * and 1 nothing is different. PS3_PAD_XINPUT_SLOTS=a,b,c,d pins it instead: the pad on slot a is port 0, slot b port 1,
++ * and so on; slots that are not listed are never read (a virtual pad that some tool keeps on slot 0, say). Read at
++ * cellPadInit. */
++static int s_xi_slot_port[PAD_MAX_HOST_PORTS];   /* slot -> port, -1 = no pad */
++static int s_xi_port_slot[PAD_MAX_HOST_PORTS];   /* port -> slot, -1 = no pad */
++static int s_xi_pin_port[PAD_MAX_HOST_PORTS];    /* pinned: slot -> port, -1 = slot not used */
++static int s_xi_pinned;                          /* PS3_PAD_XINPUT_SLOTS is set and valid */
++static int s_xi_map_ready;
++
++/* "a,b,c": 1 to 4 distinct slot numbers 0-3 (spaces allowed). out[port] = slot; returns the count, 0 for a bad value. */
++static int pad_xi_parse_slots(const char* s, int out[PAD_MAX_HOST_PORTS])
++{
++    int n = 0, seen = 0;
++    if (!s) return 0;
++    for (;;) {
++        int v;
++        while (*s == ' ' || *s == '\t') s++;
++        if (*s < '0' || *s > '3') return 0;
++        v = *s++ - '0';
++        if ((seen & (1 << v)) || n >= PAD_MAX_HOST_PORTS) return 0;
++        seen |= 1 << v;
++        out[n++] = v;
++        while (*s == ' ' || *s == '\t') s++;
++        if (!*s) return n;
++        if (*s++ != ',') return 0;
++    }
++}
++
++static void pad_xi_reset_map(void)
++{
++    const char* e = getenv("PS3_PAD_XINPUT_SLOTS");
++    int list[PAD_MAX_HOST_PORTS], n;
++    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) s_xi_slot_port[i] = s_xi_port_slot[i] = s_xi_pin_port[i] = -1;
++    s_xi_pinned = 0;
++    if (e && *e) {
++        n = pad_xi_parse_slots(e, list);
++        if (n) {
++            s_xi_pinned = 1;
++            for (int port = 0; port < n; port++) s_xi_pin_port[list[port]] = port;
++            printf("[cellPad] PS3_PAD_XINPUT_SLOTS=%s: %d XInput slot(s) pinned to ports 0..%d, other slots are not read\n", e, n, n - 1);
++        } else {
++            printf("[cellPad] PS3_PAD_XINPUT_SLOTS='%s' is not 1 to 4 distinct slot numbers 0-3 separated by commas: ignored\n", e);
++        }
++    }
++    s_xi_map_ready = 1;
++}
++
++/* The PS3 port for a pad that has just appeared on this slot, or -1. */
++static int pad_xi_port_for_new(int slot)
++{
++    if (s_xi_pinned) return s_xi_pin_port[slot];
++    for (int p = 0; p < PAD_MAX_HOST_PORTS; p++)
++        if (s_xi_port_slot[p] < 0) return p;
++    return -1;
++}
+ 
+ static void pad_poll_xinput(void)
+ {
+     const unsigned long long now = pad_now_ms();
+-    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+-        if (s_pad_empty_until[i] && now < s_pad_empty_until[i]) {
+-            s_host_state[i].connected = 0;
+-            continue;
+-        }
++    if (!s_xi_map_ready) pad_xi_reset_map();
++    for (int slot = 0; slot < PAD_MAX_HOST_PORTS; slot++) {
++        if (s_xi_pinned && s_xi_pin_port[slot] < 0) continue;                  /* a slot that is not pinned is never read */
++        if (s_pad_empty_until[slot] && now < s_pad_empty_until[slot]) continue; /* known empty: looked at again later */
+         XINPUT_STATE state;
+         memset(&state, 0, sizeof(state));
+ 
+-        DWORD result = p_xi_get_state ? p_xi_get_state((DWORD)i, &state)
++        DWORD result = p_xi_get_state ? p_xi_get_state((DWORD)slot, &state)
+                                       : ERROR_DEVICE_NOT_CONNECTED;
+         if (result != ERROR_SUCCESS) {
+-            pad_host_release(&s_host_state[i]);
+-            s_pad_empty_until[i] = now + PAD_EMPTY_RECHECK_MS
+-                                 + (unsigned long long)i * (PAD_EMPTY_RECHECK_MS / PAD_MAX_HOST_PORTS);
++            const int gone = s_xi_slot_port[slot];
++            if (gone >= 0) {
++                pad_host_release(&s_host_state[gone]);
++                s_xi_port_slot[gone] = -1;
++                s_xi_slot_port[slot] = -1;
++                printf("[cellPad] XInput slot %d unplugged: port %d is free\n", slot, gone);
++            }
++            s_pad_empty_until[slot] = now + PAD_EMPTY_RECHECK_MS
++                                    + (unsigned long long)slot * (PAD_EMPTY_RECHECK_MS / PAD_MAX_HOST_PORTS);
+             continue;
+         }
+-        s_pad_empty_until[i] = 0;
+-
+-        s_host_state[i].connected = 1;
++        s_pad_empty_until[slot] = 0;
++
++        int p = s_xi_slot_port[slot];
++        if (p < 0) {
++            p = pad_xi_port_for_new(slot);
++            if (p < 0) continue;
++            s_xi_slot_port[slot] = p;
++            s_xi_port_slot[p] = slot;
++            printf("[cellPad] XInput slot %d is port %d (player %d)\n", slot, p, p + 1);
++        }
++        PadHostState* hs = &s_host_state[p];
++        hs->connected = 1;
+         XINPUT_GAMEPAD* gp = &state.Gamepad;
+ 
+         /* Map XInput buttons to PS3 CELL_PAD_CTRL_* */
+@@ -539,38 +613,43 @@ static void pad_poll_xinput(void)
+         if (gp->wButtons & XINPUT_GAMEPAD_A)              btns |= CELL_PAD_CTRL_CROSS;
+         if (gp->wButtons & XINPUT_GAMEPAD_X)              btns |= CELL_PAD_CTRL_SQUARE;
+ 
+-        s_host_state[i].buttons = btns;
++        hs->buttons = btns;
+ 
+         /* Analog sticks. PS3 Y axis is inverted vs XInput (up = 0). Reflect about
+          * 128 (256 - x), NOT 255 - x: the latter turns a centered stick into 127,
+          * whose bits (0x7F) alias SELECT+START and can make the guest self-exit.
+          * (via sagemono, PR #42) */
+-        s_host_state[i].analog_lx = pad_xinput_stick_to_u8(gp->sThumbLX, PAD_STICK_DEADZONE);
+-        s_host_state[i].analog_ly = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbLY, PAD_STICK_DEADZONE));
+-        s_host_state[i].analog_rx = pad_xinput_stick_to_u8(gp->sThumbRX, PAD_STICK_DEADZONE);
+-        s_host_state[i].analog_ry = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbRY, PAD_STICK_DEADZONE));
++        hs->analog_lx = pad_xinput_stick_to_u8(gp->sThumbLX, PAD_STICK_DEADZONE);
++        hs->analog_ly = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbLY, PAD_STICK_DEADZONE));
++        hs->analog_rx = pad_xinput_stick_to_u8(gp->sThumbRX, PAD_STICK_DEADZONE);
++        hs->analog_ry = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbRY, PAD_STICK_DEADZONE));
+ 
+         /* Triggers */
+-        s_host_state[i].trigger_l2 = gp->bLeftTrigger;
+-        s_host_state[i].trigger_r2 = gp->bRightTrigger;
++        hs->trigger_l2 = gp->bLeftTrigger;
++        hs->trigger_r2 = gp->bRightTrigger;
+ 
+         /* Pressure-sensitive buttons: XInput has digital only, so 0 or 255 */
+-        s_host_state[i].press_up       = (btns & CELL_PAD_CTRL_UP)       ? 255 : 0;
+-        s_host_state[i].press_down     = (btns & CELL_PAD_CTRL_DOWN)     ? 255 : 0;
+-        s_host_state[i].press_left     = (btns & CELL_PAD_CTRL_LEFT)     ? 255 : 0;
+-        s_host_state[i].press_right    = (btns & CELL_PAD_CTRL_RIGHT)    ? 255 : 0;
+-        s_host_state[i].press_triangle = (btns & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0;
+-        s_host_state[i].press_circle   = (btns & CELL_PAD_CTRL_CIRCLE)   ? 255 : 0;
+-        s_host_state[i].press_cross    = (btns & CELL_PAD_CTRL_CROSS)    ? 255 : 0;
+-        s_host_state[i].press_square   = (btns & CELL_PAD_CTRL_SQUARE)   ? 255 : 0;
+-        s_host_state[i].press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
+-        s_host_state[i].press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
++        hs->press_up       = (btns & CELL_PAD_CTRL_UP)       ? 255 : 0;
++        hs->press_down     = (btns & CELL_PAD_CTRL_DOWN)     ? 255 : 0;
++        hs->press_left     = (btns & CELL_PAD_CTRL_LEFT)     ? 255 : 0;
++        hs->press_right    = (btns & CELL_PAD_CTRL_RIGHT)    ? 255 : 0;
++        hs->press_triangle = (btns & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0;
++        hs->press_circle   = (btns & CELL_PAD_CTRL_CIRCLE)   ? 255 : 0;
++        hs->press_cross    = (btns & CELL_PAD_CTRL_CROSS)    ? 255 : 0;
++        hs->press_square   = (btns & CELL_PAD_CTRL_SQUARE)   ? 255 : 0;
++        hs->press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
++        hs->press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
+     }
++    /* a port with no XInput pad behind it is not connected from here (the keyboard fallback and PAD_FILE_n set it again
++     * in pad_poll_backend, after this) */
++    for (int p = 0; p < PAD_MAX_HOST_PORTS; p++)
++        if (s_xi_port_slot[p] < 0) s_host_state[p].connected = 0;
+ }
+ 
+ static void pad_init_backend(void)
+ {
+     /* XInput needs no explicit init, only the run-time load of the DLL */
++    pad_xi_reset_map();
+     pad_xinput_load();
+ }
+ 
+@@ -1613,12 +1692,16 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
+     s_rumble[port_no].hi = hi;
+ 
+ #if PAD_BACKEND_XINPUT
+-    /* XInput keeps the motors at what they were last set to: no renewal. */
+-    if (s_host_state[port_no].connected) {
+-        XINPUT_VIBRATION vib;
+-        vib.wLeftMotorSpeed  = (WORD)lo;
+-        vib.wRightMotorSpeed = (WORD)hi;
+-        if (p_xi_set_state) p_xi_set_state((DWORD)port_no, &vib);
++    /* XInput keeps the motors at what they were last set to: no renewal. The pad behind a port is on the slot the
++     * map says (patch 0090), which is the port's own number only in the usual case. */
++    {
++        const int slot = s_xi_map_ready ? s_xi_port_slot[port_no] : -1;
++        if (slot >= 0 && s_host_state[port_no].connected) {
++            XINPUT_VIBRATION vib;
++            vib.wLeftMotorSpeed  = (WORD)lo;
++            vib.wRightMotorSpeed = (WORD)hi;
++            if (p_xi_set_state) p_xi_set_state((DWORD)slot, &vib);
++        }
+     }
+ #endif
+ 
+diff --git a/libs/input/tests/test_pad_second_port.c b/libs/input/tests/test_pad_second_port.c
+index ce84657..74ad599 100644
+--- a/libs/input/tests/test_pad_second_port.c
++++ b/libs/input/tests/test_pad_second_port.c
+@@ -11,7 +11,8 @@
+  *   scripted   PAD_FILE, PAD_FILE_2, PAD_FILE_3: ports 0..2 report connected with neutral data
+  *              (port 3, with no file, does not); a press written to the port-1 file shows in
+  *              cellPadGetData(port 1) and not in port 0 or 2; the log line names the port;
+- *   xinput     XInput controller n is port n: slot 2 plugged in alone is port 2 only;
++ *   xinput     a pad takes the lowest free port when it appears (patch 0090): slot 2 plugged in alone is port 0;
++ *              see test_pad_xinput_map.c for the whole mapping;
+  *   keyboard2  PAD_KEYBOARD_P2=1: player 2's keys (P START, U SELECT, J cross, K circle, N square,
+  *              M triangle, I up, L down, H left, O right: the emulator's profile) drive port 1 while a window of the process has
+  *              focus, nothing on focus loss, and a real controller on slot 1 wins over the keys.
+@@ -139,14 +140,15 @@ int main(int argc, char** argv)
+         return 0;
+     }
+     else if (!strcmp(mode, "xinput")) {
+-        xi_on[2] = 1; xi_buttons[2] = XINPUT_GAMEPAD_A;        /* only slot 2 is plugged in */
+-        next_report(); CHECK(read_pad(2) > 0 && buttons() == CELL_PAD_CTRL_CROSS);
+-        CHECK(info_now() == 2);                                /* virtual port 0 and the controller on port 2 */
+-        CHECK(info_status(2) == CELL_PAD_STATUS_CONNECTED && info_status(1) == 0);
++        xi_on[2] = 1; xi_buttons[2] = XINPUT_GAMEPAD_A;        /* only slot 2 is plugged in: it is player 1 */
++        next_report(); CHECK(read_pad(0) > 0 && buttons() == CELL_PAD_CTRL_CROSS);
++        CHECK(info_now() == 1);                                /* port 0 only (the virtual pad is the same port) */
++        CHECK(info_status(2) == 0 && info_status(1) == 0);
+         xi_on[1] = 1; xi_buttons[1] = XINPUT_GAMEPAD_START;
+         fake_ms += 1500;                                       /* an empty slot is looked at again after a second */
+-        next_report(); CHECK(read_pad(1) > 0 && buttons() == CELL_PAD_CTRL_START);
+-        CHECK(info_now() == 3);
++        next_report(); CHECK(read_pad(1) > 0 && buttons() == CELL_PAD_CTRL_START);   /* slot 1 is the lowest free port, 1 */
++        CHECK(info_now() == 2);
++        next_report(); CHECK(read_pad(0) > 0 && buttons() == CELL_PAD_CTRL_CROSS);   /* player 1 kept his pad */
+     }
+     else if (!strcmp(mode, "keyboard2")) {
+         _putenv_s("PAD_KEYBOARD_P2", "1");
+@@ -174,10 +176,12 @@ int main(int argc, char** argv)
+         key_down_['Z'] = 1;                                                         /* player 1's keys are not player 2's */
+         next_report(); CHECK(read_pad(1) > 0 && buttons() == CELL_PAD_CTRL_START);  /* P still down, Z ignored here */
+         key_down_['P'] = 0; key_down_['Z'] = 0;
+-        xi_on[1] = 1; xi_buttons[1] = XINPUT_GAMEPAD_B;                             /* a real controller on slot 1 wins */
++        xi_on[1] = 1; xi_buttons[1] = XINPUT_GAMEPAD_B;                             /* a real controller on slot 1 is player 1 (patch 0090) ... */
++        xi_on[2] = 1; xi_buttons[2] = XINPUT_GAMEPAD_X;                             /* ... a second one is player 2 and wins over the keys */
+         key_down_['P'] = 1;
+         fake_ms += 1500;
+-        next_report(); CHECK(read_pad(1) > 0 && buttons() == CELL_PAD_CTRL_CIRCLE);
++        next_report(); CHECK(read_pad(0) > 0 && buttons() == CELL_PAD_CTRL_CIRCLE);
++        next_report(); CHECK(read_pad(1) > 0 && buttons() == CELL_PAD_CTRL_SQUARE);
+     }
+     else if (!strcmp(mode, "stick2") || !strcmp(mode, "legacy-stick") || !strcmp(mode, "override-stick")) {
+         publish(p2, "");
+diff --git a/libs/input/tests/test_pad_xinput_map.c b/libs/input/tests/test_pad_xinput_map.c
+new file mode 100644
+index 0000000..c91cf07
+--- /dev/null
++++ b/libs/input/tests/test_pad_xinput_map.c
+@@ -0,0 +1,321 @@
++/*
++ * test_pad_xinput_map - which PS3 port an XInput pad feeds, the PS3 button and stick mapping, hot-plug and rumble
++ * routing, for the Windows (XInput) backend of cellPad.c. Patch 0090 (lane pc-shell, 28 Nov 2026).
++ *
++ * Why: Windows gives XInput slots in the order pads are switched on, not by player. With "slot n is port n" a lone pad
++ * on slot 1 was player 2 and player 1 was left on the keyboard. A pad now takes the lowest free PS3 port when it
++ * appears and keeps it until it is unplugged; PS3_PAD_XINPUT_SLOTS=a,b,.. pins slots to ports.
++ *
++ * One process per mode (the environment is read once). XInput (get and set state), the keyboard, the focus test and the
++ * clock are faked at the Win32 boundary, as in test_pad_second_port.c.
++ *   usual      pads on slots 0 and 1 are ports 0 and 1, independent (nothing different from before)
++ *   gaps       pads on slots 1 and 3 are ports 0 and 1; ports 2 and 3 are not connected
++ *   four       four pads, one button each, ports 0..3
++ *   hotplug    a pad appears (seen within about a second, the port reports ASSIGN_CHANGES once), player 1 unplugs
++ *              (his port falls back to the keyboard, player 2 keeps port 1), player 1 plugs in again (port 0 again)
++ *   pinned     PS3_PAD_XINPUT_SLOTS=2,1: slot 2 is port 0, slot 1 is port 1, slot 0 is never read
++ *   badenv     PS3_PAD_XINPUT_SLOTS=1,1: ignored (said so), the default mapping; and the parser's table
++ *   rumble     rumble for a port goes to the slot of the pad behind it
++ *   buttons    every PS3 button from its XInput one, triggers with the threshold, sticks with the dead zone and the
++ *              inverted Y axis, the left stick of a pad on a port not mirroring the d-pad
++ *   keyboard   no pad: the keyboard is player 1 (focused window only); a pad anywhere makes the keyboard stand aside
++ *
++ *   build_input_test.cmd <tree> test_pad_xinput_map <mode>
++ */
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <xinput.h>
++#include <stdint.h>
++#include <stddef.h>
++#include <stdio.h>
++#undef NDEBUG
++#include <assert.h>
++
++static ULONGLONG fake_ms = 1000;
++static ULONGLONG fake_tick(void) { return fake_ms; }
++#define GetTickCount64 fake_tick
++
++static unsigned char key_down_[256];
++static int focus_;
++static SHORT fake_key(int vk) { return (vk >= 0 && vk < 256 && key_down_[vk]) ? (SHORT)0x8000 : 0; }
++static HWND fake_fg(void) { return focus_ ? (HWND)(uintptr_t)1 : NULL; }
++static DWORD fake_wtp(HWND h, LPDWORD pid) { (void)h; if (pid) *pid = GetCurrentProcessId(); return 1; }
++#define GetAsyncKeyState fake_key
++#define GetForegroundWindow fake_fg
++#define GetWindowThreadProcessId fake_wtp
++
++#include "../cellPad.c"
++
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi;
++void ppu_resv_break_store(uint64_t a) { (void)a; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
++void spu_coh_notify_write(uint32_t a) { (void)a; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++u32 cellGcm_flip_request_count(void) { return 0; }
++
++static int xi_on[4];
++static XINPUT_GAMEPAD xi_pad[4];
++static int xi_get_calls[4];
++static DWORD WINAPI fake_xi(DWORD idx, XINPUT_STATE* st)
++{
++    if (idx >= 4) return ERROR_DEVICE_NOT_CONNECTED;
++    xi_get_calls[idx]++;
++    if (!xi_on[idx]) return ERROR_DEVICE_NOT_CONNECTED;
++    memset(st, 0, sizeof *st);
++    st->Gamepad = xi_pad[idx];
++    return ERROR_SUCCESS;
++}
++static int vib_calls, vib_slot = -1;
++static WORD vib_left, vib_right;
++static DWORD WINAPI fake_xi_set(DWORD idx, XINPUT_VIBRATION* v)
++{
++    vib_calls++; vib_slot = (int)idx; vib_left = v->wLeftMotorSpeed; vib_right = v->wRightMotorSpeed;
++    return ERROR_SUCCESS;
++}
++
++static int checks;
++#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAILED line %d: %s\n", __LINE__, #cond); exit(1); } checks++; } while (0)
++
++static CellPadData* guest = (CellPadData*)(uintptr_t)0x100;
++static void next_report(void) { fake_ms += PAD_POLL_INTERVAL_MS; }
++static s32 read_pad(unsigned port) { CHECK(cellPadGetData(port, guest) == CELL_OK); return (s32)vm_read32(0x100); }
++static u16 word(unsigned n) { return vm_read16(0x104 + n * 2); }
++static u16 buttons(void) { return (u16)(word(CELL_PAD_BTN_OFFSET_DIGITAL1) | (word(CELL_PAD_BTN_OFFSET_DIGITAL2) << 8)); }
++static u32 info_now(void) { CHECK(cellPadGetInfo((CellPadInfo2*)(uintptr_t)0x2000) == CELL_OK); return vm_read32(0x2000 + 4); }
++static u8 info_status(unsigned port) { return (u8)(vm_read8(0x2000 + 0x208 + port) & CELL_PAD_STATUS_CONNECTED); }
++/* GetInfo2: the whole status word of a port (connected bit and the assign-changes bit) */
++static u32 info2_status(unsigned port)
++{
++    CHECK(cellPadGetInfo2((CellPadInfo2*)(uintptr_t)0x3000) == CELL_OK);
++    return vm_read32(0x3000 + (u32)offsetof(CellPadInfo2, port_status) + port * 4);
++}
++static void drain_assign_flags(void) { for (unsigned p = 0; p < 4; p++) (void)info2_status(p); }
++
++static void plug(int slot, WORD buttons_) { xi_on[slot] = 1; memset(&xi_pad[slot], 0, sizeof xi_pad[slot]); xi_pad[slot].wButtons = buttons_; }
++
++int main(int argc, char** argv)
++{
++    CHECK(argc == 2);
++    const char* mode = argv[1];
++    vm_base = (uint8_t*)calloc(1, 0x10000);
++    ppu_vm_size = 0x10000;
++    p_xi_get_state = fake_xi;
++    p_xi_set_state = fake_xi_set;
++    s_pad_initialized = 1; s_max_connect = 7;
++    CHECK(getenv("PAD_FILE") == NULL && getenv("PAD_FILE_2") == NULL && getenv("PAD_KEYBOARD_P2") == NULL);
++    CHECK(getenv("PS3_PAD_XINPUT_SLOTS") == NULL);
++    if (!strcmp(mode, "pinned")) _putenv_s("PS3_PAD_XINPUT_SLOTS", "2,1");
++    if (!strcmp(mode, "badenv")) _putenv_s("PS3_PAD_XINPUT_SLOTS", "1,1");
++    FILE* keep = freopen("pad_xinput_map_stdout.log", "w", stdout); CHECK(keep != NULL);
++
++    if (!strcmp(mode, "usual")) {
++        plug(0, XINPUT_GAMEPAD_A); plug(1, XINPUT_GAMEPAD_START);
++        next_report(); CHECK(read_pad(0) > 0 && buttons() == CELL_PAD_CTRL_CROSS);
++        next_report(); CHECK(read_pad(1) > 0 && buttons() == CELL_PAD_CTRL_START);
++        CHECK(info_now() == 2 && info_status(0) == CELL_PAD_STATUS_CONNECTED && info_status(1) == CELL_PAD_STATUS_CONNECTED);
++        CHECK(info_status(2) == 0 && info_status(3) == 0);
++        next_report(); CHECK(read_pad(2) == 0 && read_pad(3) == 0);
++        CHECK(s_xi_slot_port[0] == 0 && s_xi_slot_port[1] == 1 && s_xi_port_slot[0] == 0 && s_xi_port_slot[1] == 1);
++    }
++    else if (!strcmp(mode, "gaps")) {
++        plug(1, XINPUT_GAMEPAD_A); plug(3, XINPUT_GAMEPAD_B);
++        next_report(); CHECK(read_pad(0) > 0 && buttons() == CELL_PAD_CTRL_CROSS);          /* slot 1 is player 1 */
++        next_report(); CHECK(read_pad(1) > 0 && buttons() == CELL_PAD_CTRL_CIRCLE);         /* slot 3 is player 2 */
++        CHECK(info_now() == 2);
++        CHECK(info_status(0) == CELL_PAD_STATUS_CONNECTED && info_status(1) == CELL_PAD_STATUS_CONNECTED);
++        CHECK(info_status(2) == 0 && info_status(3) == 0);
++        next_report(); CHECK(read_pad(2) == 0 && read_pad(3) == 0);
++        CHECK(!s_host_state[2].connected && !s_host_state[3].connected);
++    }
++    else if (!strcmp(mode, "four")) {
++        plug(0, XINPUT_GAMEPAD_A); plug(1, XINPUT_GAMEPAD_B); plug(2, XINPUT_GAMEPAD_X); plug(3, XINPUT_GAMEPAD_Y);
++        static const u16 want[4] = { CELL_PAD_CTRL_CROSS, CELL_PAD_CTRL_CIRCLE, CELL_PAD_CTRL_SQUARE, CELL_PAD_CTRL_TRIANGLE };
++        for (unsigned p = 0; p < 4; p++) { next_report(); CHECK(read_pad(p) > 0 && buttons() == want[p]); }
++        CHECK(info_now() == 4);
++        /* each port sees only its own pad when buttons change independently */
++        xi_pad[2].wButtons = XINPUT_GAMEPAD_START;
++        next_report(); CHECK(read_pad(2) > 0 && buttons() == CELL_PAD_CTRL_START);
++        next_report(); CHECK(read_pad(0) > 0 && buttons() == CELL_PAD_CTRL_CROSS);
++        next_report(); CHECK(read_pad(3) > 0 && buttons() == CELL_PAD_CTRL_TRIANGLE);
++    }
++    else if (!strcmp(mode, "hotplug")) {
++        focus_ = 1;
++        plug(0, XINPUT_GAMEPAD_A);
++        next_report(); CHECK(read_pad(0) > 0 && buttons() == CELL_PAD_CTRL_CROSS);
++        CHECK(info_now() == 1);
++        drain_assign_flags();                                                              /* the initial baseline */
++        CHECK((info2_status(1) & CELL_PAD_STATUS_ASSIGN_CHANGES) == 0);
++        /* player 2 switches a pad on: seen after the once-a-second look at the empty slot, flagged once */
++        plug(1, XINPUT_GAMEPAD_START);
++        next_report(); CHECK(read_pad(1) == 0);                                            /* too soon: still looked at as empty */
++        fake_ms += 1500;
++        next_report(); CHECK(read_pad(1) > 0 && buttons() == CELL_PAD_CTRL_START);
++        { u32 s = info2_status(1);
++          CHECK((s & CELL_PAD_STATUS_CONNECTED) && (s & CELL_PAD_STATUS_ASSIGN_CHANGES)); }
++        { u32 s = info2_status(1);
++          CHECK((s & CELL_PAD_STATUS_CONNECTED) && !(s & CELL_PAD_STATUS_ASSIGN_CHANGES)); }   /* reported once */
++        /* player 1 unplugs: port 0 falls back to the keyboard, player 2 is still port 1 with his own pad */
++        xi_on[0] = 0;
++        key_down_['Z'] = 1;
++        next_report(); CHECK(read_pad(0) > 0 && buttons() == CELL_PAD_CTRL_CROSS);          /* the keyboard (Z), not the pad */
++        next_report(); CHECK(read_pad(1) > 0 && buttons() == CELL_PAD_CTRL_START);          /* player 2 unmoved */
++        CHECK(s_xi_slot_port[1] == 1 && s_xi_port_slot[0] == -1);
++        key_down_['Z'] = 0;
++        /* player 1 plugs in again: back on port 0 (the lowest free), the keyboard stands aside */
++        plug(0, XINPUT_GAMEPAD_B);
++        key_down_['Z'] = 1;
++        fake_ms += 1500;
++        next_report(); CHECK(read_pad(0) > 0 && buttons() == CELL_PAD_CTRL_CIRCLE);
++        next_report(); CHECK(read_pad(1) > 0 && buttons() == CELL_PAD_CTRL_START);
++        key_down_['Z'] = 0;
++        /* player 2 unplugs: port 1 is disconnected, flagged once, player 1 unmoved */
++        drain_assign_flags();
++        xi_on[1] = 0;
++        next_report(); CHECK(read_pad(1) == 0);
++        { u32 s = info2_status(1);
++          CHECK(!(s & CELL_PAD_STATUS_CONNECTED) && (s & CELL_PAD_STATUS_ASSIGN_CHANGES)); }
++        next_report(); CHECK(read_pad(0) > 0 && buttons() == CELL_PAD_CTRL_CIRCLE);
++        /* a pad held down at the moment of unplugging does not stay pressed: switch player 1 off with START held */
++        xi_pad[0].wButtons = XINPUT_GAMEPAD_START;
++        next_report(); CHECK(read_pad(0) > 0 && buttons() == CELL_PAD_CTRL_START);
++        xi_on[0] = 0;
++        next_report(); CHECK(read_pad(0) > 0 && buttons() == 0);                            /* keyboard fallback, nothing held */
++    }
++    else if (!strcmp(mode, "pinned")) {
++        plug(0, XINPUT_GAMEPAD_A); plug(1, XINPUT_GAMEPAD_B); plug(2, XINPUT_GAMEPAD_X);
++        next_report(); CHECK(read_pad(0) > 0 && buttons() == CELL_PAD_CTRL_SQUARE);        /* slot 2 is port 0 */
++        next_report(); CHECK(read_pad(1) > 0 && buttons() == CELL_PAD_CTRL_CIRCLE);        /* slot 1 is port 1 */
++        CHECK(info_now() == 2);
++        next_report(); CHECK(read_pad(2) == 0);                                            /* slot 0 is not read: port 2 is empty */
++        fake_ms += 3000; next_report(); (void)read_pad(0);
++        CHECK(xi_get_calls[0] == 0);                                                       /* never even asked */
++        CHECK(xi_get_calls[1] > 0 && xi_get_calls[2] > 0);
++        CHECK(s_xi_pinned == 1 && s_xi_pin_port[2] == 0 && s_xi_pin_port[1] == 1 && s_xi_pin_port[0] == -1);
++        fflush(stdout);
++        FILE* f = fopen("pad_xinput_map_stdout.log", "r"); CHECK(f != NULL);
++        char log[4096]; size_t n = fread(log, 1, sizeof log - 1, f); log[n] = 0; fclose(f);
++        CHECK(strstr(log, "PS3_PAD_XINPUT_SLOTS=2,1: 2 XInput slot(s) pinned") != NULL);
++        CHECK(strstr(log, "XInput slot 2 is port 0 (player 1)") != NULL && strstr(log, "XInput slot 1 is port 1 (player 2)") != NULL);
++    }
++    else if (!strcmp(mode, "badenv")) {
++        int out[4];
++        CHECK(pad_xi_parse_slots("0", out) == 1 && out[0] == 0);
++        CHECK(pad_xi_parse_slots("3,2,1,0", out) == 4 && out[0] == 3 && out[1] == 2 && out[2] == 1 && out[3] == 0);
++        CHECK(pad_xi_parse_slots(" 2 , 1 ", out) == 2 && out[0] == 2 && out[1] == 1);
++        CHECK(pad_xi_parse_slots("1,1", out) == 0);          /* a slot twice */
++        CHECK(pad_xi_parse_slots("", out) == 0);
++        CHECK(pad_xi_parse_slots(NULL, out) == 0);
++        CHECK(pad_xi_parse_slots("4", out) == 0);            /* there are slots 0-3 */
++        CHECK(pad_xi_parse_slots("-1", out) == 0);
++        CHECK(pad_xi_parse_slots("1,", out) == 0);
++        CHECK(pad_xi_parse_slots(",1", out) == 0);
++        CHECK(pad_xi_parse_slots("1 2", out) == 0);
++        CHECK(pad_xi_parse_slots("10", out) == 0);
++        CHECK(pad_xi_parse_slots("0,1,2,3,0", out) == 0);
++        CHECK(pad_xi_parse_slots("a", out) == 0);
++        /* the bad value is ignored (and says so): the default mapping */
++        plug(1, XINPUT_GAMEPAD_A);
++        next_report(); CHECK(read_pad(0) > 0 && buttons() == CELL_PAD_CTRL_CROSS);
++        CHECK(!s_xi_pinned);
++        fflush(stdout);
++        FILE* f = fopen("pad_xinput_map_stdout.log", "r"); CHECK(f != NULL);
++        char log[4096]; size_t n = fread(log, 1, sizeof log - 1, f); log[n] = 0; fclose(f);
++        CHECK(strstr(log, "PS3_PAD_XINPUT_SLOTS='1,1' is not 1 to 4 distinct slot numbers") != NULL);
++    }
++    else if (!strcmp(mode, "rumble")) {
++        plug(2, 0);                                                                         /* player 1 is on slot 2 */
++        next_report(); CHECK(read_pad(0) > 0);
++        CellPadActParam* ap = (CellPadActParam*)(uintptr_t)0x4000;                          /* a guest address */
++        vm_base[0x4000 + CELL_PAD_ACTUATOR_PARAM_SMALL] = 1;
++        vm_base[0x4000 + CELL_PAD_ACTUATOR_PARAM_LARGE] = 128;
++        CHECK(cellPadSetActDirect(0, ap) == CELL_OK);
++        CHECK(vib_calls == 1 && vib_slot == 2);                                             /* the slot of the pad, not slot 0 */
++        CHECK(vib_left == 128 * 257u && vib_right == 0xFFFF);
++        CHECK(cellPadSetActDirect(1, ap) == CELL_OK);
++        CHECK(vib_calls == 1);                                                              /* port 1 has no pad: nothing sent */
++        plug(0, 0);                                                                         /* a second pad, on slot 0, is port 1 */
++        fake_ms += 1500; next_report(); CHECK(read_pad(1) > 0);
++        CHECK(cellPadSetActDirect(1, ap) == CELL_OK);
++        CHECK(vib_calls == 2 && vib_slot == 0);
++    }
++    else if (!strcmp(mode, "buttons")) {
++        static const struct { WORD x; u16 ps3; } map[] = {
++            { XINPUT_GAMEPAD_A, CELL_PAD_CTRL_CROSS },      { XINPUT_GAMEPAD_B, CELL_PAD_CTRL_CIRCLE },
++            { XINPUT_GAMEPAD_X, CELL_PAD_CTRL_SQUARE },     { XINPUT_GAMEPAD_Y, CELL_PAD_CTRL_TRIANGLE },
++            { XINPUT_GAMEPAD_LEFT_SHOULDER, CELL_PAD_CTRL_L1 }, { XINPUT_GAMEPAD_RIGHT_SHOULDER, CELL_PAD_CTRL_R1 },
++            { XINPUT_GAMEPAD_BACK, CELL_PAD_CTRL_SELECT },  { XINPUT_GAMEPAD_START, CELL_PAD_CTRL_START },
++            { XINPUT_GAMEPAD_LEFT_THUMB, CELL_PAD_CTRL_L3 }, { XINPUT_GAMEPAD_RIGHT_THUMB, CELL_PAD_CTRL_R3 },
++            { XINPUT_GAMEPAD_DPAD_UP, CELL_PAD_CTRL_UP },   { XINPUT_GAMEPAD_DPAD_DOWN, CELL_PAD_CTRL_DOWN },
++            { XINPUT_GAMEPAD_DPAD_LEFT, CELL_PAD_CTRL_LEFT }, { XINPUT_GAMEPAD_DPAD_RIGHT, CELL_PAD_CTRL_RIGHT },
++        };
++        plug(0, 0); plug(1, 0);
++        for (unsigned i = 0; i < sizeof map / sizeof map[0]; i++) {
++            xi_pad[1].wButtons = map[i].x;                                                  /* on player 2's pad: nothing leaks to port 0 */
++            next_report(); CHECK(read_pad(1) > 0 && buttons() == map[i].ps3);
++            next_report(); CHECK(read_pad(0) > 0 && buttons() == 0);
++        }
++        xi_pad[1].wButtons = 0;
++        /* triggers: the digital L2/R2 bit above the threshold, the analog value passed through */
++        xi_pad[0].bLeftTrigger = PAD_TRIGGER_THRESHOLD;                                     /* at the threshold: not pressed */
++        next_report(); CHECK(read_pad(0) > 0 && !(buttons() & CELL_PAD_CTRL_L2));
++        xi_pad[0].bLeftTrigger = PAD_TRIGGER_THRESHOLD + 1; xi_pad[0].bRightTrigger = 255;
++        next_report(); CHECK(read_pad(0) > 0 && (buttons() & CELL_PAD_CTRL_L2) && (buttons() & CELL_PAD_CTRL_R2));
++        CHECK(s_host_state[0].trigger_l2 == PAD_TRIGGER_THRESHOLD + 1 && s_host_state[0].trigger_r2 == 255);
++        xi_pad[0].bLeftTrigger = xi_pad[0].bRightTrigger = 0;
++        /* sticks: centred 128, inside the dead zone 128, the extremes, Y inverted (up is small), per pad */
++        xi_pad[0].sThumbLX = 0; xi_pad[0].sThumbLY = 0; xi_pad[0].sThumbRX = 0; xi_pad[0].sThumbRY = 0;
++        next_report(); CHECK(read_pad(0) > 0);
++        CHECK(word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) == 128 && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y) == 128);
++        CHECK(word(CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X) == 128 && word(CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y) == 128);
++        xi_pad[0].sThumbLX = PAD_STICK_DEADZONE; xi_pad[0].sThumbRY = -PAD_STICK_DEADZONE;  /* on the dead-zone edge, one axis each: still centred */
++        next_report(); CHECK(read_pad(0) > 0);
++        CHECK(word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) == 128 && word(CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y) == 128);
++        xi_pad[0].sThumbRY = 0;
++        xi_pad[0].sThumbLX = 32767;                                                         /* right: one axis at a time */
++        next_report(); CHECK(read_pad(0) > 0);
++        CHECK(word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) == 255 && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y) == 128);
++        xi_pad[0].sThumbLX = 0; xi_pad[0].sThumbLY = 32767;                                 /* UP: small, the Y axis is inverted */
++        next_report(); CHECK(read_pad(0) > 0);
++        CHECK(word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) == 128 && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y) <= 2);
++        xi_pad[0].sThumbLY = 0; xi_pad[0].sThumbRX = -32768;                                /* left */
++        next_report(); CHECK(read_pad(0) > 0);
++        CHECK(word(CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X) <= 2 && word(CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y) == 128);
++        xi_pad[0].sThumbRX = 0; xi_pad[0].sThumbRY = -32768;                                /* DOWN: large */
++        next_report(); CHECK(read_pad(0) > 0);
++        CHECK(word(CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X) == 128 && word(CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y) >= 254);
++        xi_pad[0].sThumbRY = 0;
++        xi_pad[1].sThumbLX = 20000;                                                        /* player 2's stick only moves port 1 */
++        next_report(); CHECK(read_pad(1) > 0);
++        CHECK(word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) > 128 + 40 && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y) == 128);
++        /* no value in a centred or released pad is the one that aliases SELECT+START (127) */
++        xi_pad[0].sThumbLX = xi_pad[0].sThumbLY = xi_pad[0].sThumbRX = xi_pad[0].sThumbRY = 0;
++        next_report(); CHECK(read_pad(0) > 0);
++        CHECK(word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) != 127 && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y) != 127);
++    }
++    else if (!strcmp(mode, "keyboard")) {
++        focus_ = 1;
++        key_down_['Z'] = 1;
++        next_report(); CHECK(read_pad(0) > 0 && buttons() == CELL_PAD_CTRL_CROSS);          /* no pad: the keyboard is player 1 */
++        next_report(); CHECK(read_pad(1) == 0);                                             /* and nobody is player 2 */
++        CHECK(info_now() == 1);
++        focus_ = 0;
++        next_report(); CHECK(read_pad(0) > 0 && buttons() == 0);                            /* window not in front: keys ignored */
++        focus_ = 1;
++        plug(2, XINPUT_GAMEPAD_B);                                                          /* a pad on slot 2: player 1, keyboard stands aside */
++        fake_ms += 1500;
++        next_report(); CHECK(read_pad(0) > 0 && buttons() == CELL_PAD_CTRL_CIRCLE);
++        CHECK(info_now() == 1);
++        key_down_['Z'] = 0;
++        xi_on[2] = 0;                                                                       /* pad off again: the keyboard is back */
++        key_down_['X'] = 1;
++        next_report(); CHECK(read_pad(0) > 0 && buttons() == CELL_PAD_CTRL_CIRCLE);        /* X = circle on the keyboard */
++    }
++    else { CHECK(0); }
++    fprintf(stderr, "test_pad_xinput_map %s: all passed (%d checks)\n", mode, checks);
++    return 0;
++}
+-- 
+2.54.0.windows.1
+

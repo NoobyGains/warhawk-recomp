@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions, ideas and results
+    url: https://github.com/NoobyGains/warhawk-recomp/discussions
+    about: Ask how to build, share what you found, discuss ideas.
+  - name: Private report (security, published game material, code of conduct)
+    url: https://github.com/NoobyGains/warhawk-recomp/security/advisories/new
+    about: Only maintainers can see these reports.

@@ -1,0 +1,312 @@
+spu-perf 0104: SPU single precision natively in MXCSR round-toward-zero mode on x86 (build-time opt-in)
+
+Tree: TOOLKIT (base fd215f9). git apply --check OK alone and after 0101+0102. Ported from upstream PR
+sp00nznet/ps3recomp#632 by rigaz29 (open since 2026-10-28; maintainer 2026-11-06: "The SSE4.1 shifts and opt-in
+SPU_FLOAT_RZ are fine"), MIT: commits 640d3302fd and 5f11e44dbf, helper parts only (not the shufb rewrite, the
+lock-line park, the PUT order or SPU_COH_STATS). Status: NOT RUN in the game. Inert unless the lifted SPU sources
+are compiled with -DSPU_FLOAT_RZ_FORCE (project patch 0105, PORT_SPU_FLOAT_RZ=ON).
+Symptom: by spu_recomp.c line, the single-precision family is ~57% of run 174's lifted job time (fma 24%, fm 13%,
+  fa 6%, fnms 6%, fs 5%, fms 2%). Even the AVX2 forms (0100) widen to double, truncate, narrow and check per op.
+Cause: the SPU truncates (round toward zero), flushes denormals and has no Inf/NaN; the host rounds to nearest, so
+  every op is emulated exactly instead of done natively.
+Fix: with SPU_FLOAT_RZ_FORCE the AVX2 spu_fa/fs/fm/fma/fms/fnms are the native forms: addps/mulps (vfmadd with
+  -mfma, else the exact double product + truncating add + truncating narrow), then |r| < FLT_MAX and the +0 rule;
+  every other lane (extended-range operands, results at/over FLT_MAX, 0 x extended) still takes the exact per-lane
+  path. Each such TU sets g_spu_float_rz from a constructor; spu_float_mode_enter (spu_run_with_halt, the one path
+  into lifted SPU code: spurs_job, spurs_policy, spu_lifted_job, spu_lifted_thread, spu_raw) then sets MXCSR
+  RC=toward zero + FTZ + DAZ and restores the caller's MXCSR on the way out (halt path included). Double precision
+  (dfa..dfnma, frds) clears the mode around itself. DEPARTURES from the PR: (1) the form is chosen at compile time,
+  not by testing g_spu_float_rz per op: that per-op load/branch cost ~10% with the mode off (evidence\
+  0104-flag-cost.txt: 1.100x vs 0100); now RZ-off is 0.987x of 0100 (noise); (2) the shared flag is
+  __declspec(selectany) on Windows: the PR's weak-with-initializer gave "duplicate symbol" in lld-link.
+  SPU_FLOAT_RZ_CHECK (project PORT_SPU_FLOAT_RZ_CHECK) compares every native result with the integer reference
+  and prints [spu-rz-check] lines: a validation build for Warhawk's own data.
+Tests (0 mismatches each; evidence\0104-*.txt, D:\tmp\spu-perf-20261128\rz\*.out):
+  - toolkit test_spu_float_exact.c (RZ passes ported from the PR): SSE4.1 (the interpreter's forms), AVX2 exact,
+    AVX2+FMA exact: 446,840,832 lanes in RN AND again under RZ MXCSR, plus double precision under RZ; FORCE
+    builds (-mavx2 [-mfma] -DSPU_FLOAT_RZ_FORCE): 446,840,832 lanes under RZ + double precision.
+  - tests\xbench (generated 512-op program in run 174's op mix), the FORCE build run in RZ MXCSR: vs the 0100
+    build 225,000 register files, vs today's build 112,500 (normal, 3% and 30% special lanes), bit-identical.
+  - runtime SPU code (spu_channels/drain/coherency/spurs_policy/dispatch) has no float arithmetic outside
+    diagnostics (grep), so nothing else on an SPU thread changes behaviour under the mode.
+Benchmark (same exe, 9950X3D pinned core, median of 11): vs today: 0100 0.718x, 0100+0104/0105 RZ 0.274x;
+  vs 0100: RZ 0.401x. With -mfma: 0.281x of today. Projection (not run): lifted job CPU to ~30% of today.
+Build: the toolkit change rebuilds the runtime lib and the SPU TUs (spu_helpers.h); no PPU TU includes it.
+
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 8f6d933..9015fd8 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -266,6 +266,17 @@ static uint64_t spu_float_mode_enter(void)
+     if (v == SPU_FPCR_RZFZ) return ~0ull;   /* nested run: the outer one restores */
+     __asm__ volatile("msr fpcr, %0" :: "r"((uint64_t)SPU_FPCR_RZFZ));
+     return v;
++#elif (defined(__x86_64__) || defined(_M_X64)) && !defined(SPU_SCALAR_HELPERS)
++    /* x86 (spu-perf 0104, from PR #632): MXCSR at round toward zero with FTZ and DAZ (SPU_MXCSR_RZFZ) when the
++     * lifted SPU code was built with its native forms (SPU_FLOAT_RZ_FORCE: each such TU sets g_spu_float_rz
++     * from a constructor, before main). Those forms are only correct in this mode, so it is not an environment
++     * choice here: the build decides (project option PORT_SPU_FLOAT_RZ). The SSE4.1 and scalar forms the
++     * runtime's interpreter uses, and the exact AVX2 forms, are exact in either mode. */
++    if (!__atomic_load_n(&g_spu_float_rz, __ATOMIC_ACQUIRE)) return ~0ull;
++    const unsigned v = _mm_getcsr();
++    if ((v & SPU_MXCSR_RZFZ) == SPU_MXCSR_RZFZ) return ~0ull;   /* nested run: the outer one restores */
++    _mm_setcsr(v | SPU_MXCSR_RZFZ);
++    return v;
+ #else
+     return ~0ull;
+ #endif
+@@ -274,6 +285,8 @@ static void spu_float_mode_leave(uint64_t outer)
+ {
+ #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
+     if (outer != ~0ull) __asm__ volatile("msr fpcr, %0" :: "r"(outer));
++#elif (defined(__x86_64__) || defined(_M_X64)) && !defined(SPU_SCALAR_HELPERS)
++    if (outer != ~0ull) _mm_setcsr((unsigned)outer);
+ #else
+     (void)outer;
+ #endif
+diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
+index 7b8a9b9..cb12f54 100644
+--- a/runtime/spu/spu_helpers.h
++++ b/runtime/spu/spu_helpers.h
+@@ -787,6 +787,19 @@ SPU__SF_V2(spu__fm_s, spu__fm_any(x, y))
+ SPU__SF_V3(spu__fma_s,  spu__fma_any(x, y, z, 0, 0))
+ SPU__SF_V3(spu__fms_s,  spu__fma_any(x, y, z, 0, 0x80000000u))
+ SPU__SF_V3(spu__fnms_s, spu__fma_any(x, y, z, 0x80000000u, 0))
++/* SPU_FLOAT_RZ on x86 (spu-perf 0104, from ps3recomp PR #632 by rigaz29, MIT): MXCSR at round toward zero with
++ * flush-to-zero and denormals-are-zero while SPU code runs (spu_float_mode_enter, runtime/spu/spu_channels.c).
++ * g_spu_float_rz is set before the first run that switches the mode, and with it every run does, so lifted code
++ * reads the flag instead of MXCSR (the AVX2 forms of spu_fa below). One global shared by every TU that includes
++ * this header: selectany on COFF (a weak definition with an initializer is a duplicate symbol for lld-link),
++ * weak elsewhere. */
++#define SPU_MXCSR_RZFZ 0xE040u   /* FTZ (bit 15), RC = 11 toward zero (bits 13-14), DAZ (bit 6) */
++#if defined(_WIN32)
++#define SPU_RZ_SHARED __declspec(selectany)
++#else
++#define SPU_RZ_SHARED __attribute__((weak))
++#endif
++SPU_RZ_SHARED int g_spu_float_rz = 0;
+ #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
+ /* Four lanes at a time, every lane exact, with no FPCR change. The host rounds to nearest (the
+  * thread's default FPCR: RN, no flush-to-zero -- writing FPCR per op serializes, ~17 ns on an
+@@ -1105,9 +1118,7 @@ SPU__X8_INLINE u128 spu__x8_fa(u128 a, u128 b, uint32_t negb) {
+     ok = _mm_and_si128(ok, pre);
+     return spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fa_fix(spu__x8_st(r), ok, a, b, negb);
+ }
+-SPU__X8_INLINE u128 spu_fa(u128 a, u128 b) { return spu__x8_fa(a, b, 0); }
+-SPU__X8_INLINE u128 spu_fs(u128 a, u128 b) { return spu__x8_fa(a, b, 0x80000000u); }
+-SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) {
++SPU__X8_INLINE u128 spu__x8_fm(u128 a, u128 b) {
+     const __m128i x = spu__x8_ld(a), y = spu__x8_ld(b);
+     __m128i ok, zm;
+     const __m128i r = spu__x8_trunc0(_mm256_mul_pd(spu__x8_wide(x), spu__x8_wide(y)), &ok, &zm, NULL);
+@@ -1126,9 +1137,100 @@ SPU__X8_INLINE u128 spu__x8_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t
+     ok = _mm_and_si128(ok, _mm_and_si128(_mm_and_si128(spu__x8_plain0(x), spu__x8_plain0(y)), spu__x8_plain0(z)));
+     return spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fma_fix(spu__x8_st(r), ok, a, b, c, negp, negc);
+ }
++/* SPU_FLOAT_RZ (spu-perf 0104, from PR #632): in MXCSR's round toward zero with FTZ and DAZ, the host's own
++ * single-precision op truncates like the SPU and reads and writes a denormal as zero; what is left is the range
++ * check and the +0 rule. Overflow gives FLT_MAX in this mode, which the range check leaves to the per-lane path with
++ * Inf and NaN (an extended-range operand). fm and fma take the operands as they are: DAZ reads an SPU zero (biased
++ * exponent 0) as zero, so a zero product is zero and a zero addend adds nothing, and the one case the SPU defines
++ * differently -- zero times an extended-range word, NaN here -- fails the range check and is redone by the
++ * per-lane path, as are an extended-range addend and any result at or past FLT_MAX. */
++SPU__X8_INLINE __m128i spu__x8_z(__m128i x) {            /* biased exponent 0: an SPU zero */
++    return _mm_cmpeq_epi32(_mm_and_si128(x, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128());
++}
++SPU__X8_INLINE __m128i spu__x8_inrange(__m128i s) {      /* |s| < FLT_MAX (Inf and NaN fail) */
++    return _mm_cmpgt_epi32(_mm_set1_epi32(0x7F7FFFFF), _mm_and_si128(s, _mm_set1_epi32(0x7FFFFFFF)));
++}
++SPU__X8_INLINE __m128i spu__x8_flush(__m128i r) { return _mm_andnot_si128(spu__x8_z(r), r); }   /* zero: +0 */
++SPU__X8_INLINE __m128 spu__x8_f(__m128i v) { return _mm_castsi128_ps(v); }
++#if defined(SPU_FLOAT_RZ_CHECK)
++/* Check build (-DSPU_FLOAT_RZ_CHECK on the SPU sources): every native result against the integer reference, which
++ * does not depend on MXCSR; mismatches are counted and the first 32 printed with the operands and MXCSR. Slow; for
++ * checking a title's own data, not for play. */
++SPU_RZ_SHARED volatile long long g_spu_rz_ops = 0;
++SPU_RZ_SHARED volatile long long g_spu_rz_bad = 0;
++static __attribute__((noinline, cold, unused)) u128 spu__x8_rz_check(u128 got, int op, u128 a, u128 b, u128 c,
++                                                                    uint32_t negp, uint32_t negc) {
++    static const char* const name[3] = { "fa/fs", "fm", "fma" };
++    const long long n = __atomic_add_fetch(&g_spu_rz_ops, 1, __ATOMIC_RELAXED);
++    for (int i = 0; i < 4; i++) {
++        const uint32_t x = a._u32[i], y = b._u32[i], z = c._u32[i];
++        const uint32_t ref = op == 0 ? spu__fa_lane(x, y ^ negc) : op == 1 ? spu__fm_lane(x, y)
++                                     : spu__fma_lane(x, y, z, negp, negc);
++        if (got._u32[i] == ref) continue;
++        if (__atomic_add_fetch(&g_spu_rz_bad, 1, __ATOMIC_RELAXED) <= 32)
++            fprintf(stderr, "[spu-rz-check] %s MISMATCH a=%08X b=%08X c=%08X neg=%X/%X got=%08X ref=%08X mxcsr=%04X\n",
++                    name[op], x, y, z, negp, negc, got._u32[i], ref, _mm_getcsr());
++    }
++    if ((n & 0x3FFFFFF) == 0)
++        fprintf(stderr, "[spu-rz-check] %lld vector ops checked, %lld lanes differ\n", n, g_spu_rz_bad);
++    return got;
++}
++#define SPU__X8_RZ_CHECK(r, op, a, b, c, np, nc) spu__x8_rz_check(r, op, a, b, c, np, nc)
++#else
++#define SPU__X8_RZ_CHECK(r, op, a, b, c, np, nc) (r)
++#endif
++SPU__X8_INLINE u128 spu__x8_rz_fa(u128 a, u128 b, uint32_t negb) {
++    const __m128i x = spu__x8_ld(a), y = _mm_xor_si128(spu__x8_ld(b), _mm_set1_epi32((int)negb));
++    const __m128i s = _mm_castps_si128(_mm_add_ps(spu__x8_f(x), spu__x8_f(y)));
++    const __m128i ok = spu__x8_inrange(s), r = spu__x8_flush(s);
++    return SPU__X8_RZ_CHECK(spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fa_fix(spu__x8_st(r), ok, a, b, negb),
++                            0, a, b, b, 0, negb);
++}
++SPU__X8_INLINE u128 spu__x8_rz_fm(u128 a, u128 b) {
++    const __m128i x = spu__x8_ld(a), y = spu__x8_ld(b);
++    const __m128i s = _mm_castps_si128(_mm_mul_ps(spu__x8_f(x), spu__x8_f(y)));
++    const __m128i ok = spu__x8_inrange(s), r = spu__x8_flush(s);
++    return SPU__X8_RZ_CHECK(spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fm_fix(spu__x8_st(r), ok, a, b),
++                            1, a, b, b, 0, 0);
++}
++SPU__X8_INLINE u128 spu__x8_rz_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
++    const __m128i x = _mm_xor_si128(spu__x8_ld(a), _mm_set1_epi32((int)negp)), y = spu__x8_ld(b);
++    const __m128i z = _mm_xor_si128(spu__x8_ld(c), _mm_set1_epi32((int)negc));
++#if defined(__FMA__)
++    const __m128i s = _mm_castps_si128(_mm_fmadd_ps(spu__x8_f(x), spu__x8_f(y), spu__x8_f(z)));
++#else
++    /* x*y is exact in double; the add truncates at 53 bits and the narrowing at 24, which is the truncation at 24:
++     * the 53-bit one lies between it and the exact sum. DAZ applies to the widening too. */
++    const __m128i s = _mm_castps_si128(_mm256_cvtpd_ps(_mm256_add_pd(
++        _mm256_mul_pd(spu__x8_wide(x), spu__x8_wide(y)), spu__x8_wide(z))));
++#endif
++    const __m128i ok = spu__x8_inrange(s), r = spu__x8_flush(s);
++    return SPU__X8_RZ_CHECK(spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fma_fix(spu__x8_st(r), ok, a, b, c, negp, negc),
++                            2, a, b, c, negp, negc);
++}
++/* Which form a TU uses is chosen at COMPILE time here (spu-perf 0104 departs from PR #632, which tested
++ * g_spu_float_rz before every op): that per-op load and branch, plus both forms inlined at every site, cost about
++ * 10% of a lifted job's time with the mode off (tests/xbench, rzcost). SPU_FLOAT_RZ_FORCE (the project's
++ * PORT_SPU_FLOAT_RZ option, on the lifted SPU sources) selects the native forms, and each such TU sets
++ * g_spu_float_rz from a constructor, before main, so spu_float_mode_enter switches MXCSR for every run. The native
++ * forms are only correct in that mode, and every path into lifted SPU code goes through spu_run_with_halt. Without
++ * the define the exact forms run, as before, and nothing switches MXCSR. */
++#if defined(SPU_FLOAT_RZ_FORCE)
++static void __attribute__((constructor, used)) spu__x8_rz_announce(void) { __atomic_store_n(&g_spu_float_rz, 1, __ATOMIC_RELEASE); }
++SPU__X8_INLINE u128 spu_fa(u128 a, u128 b) { return spu__x8_rz_fa(a, b, 0); }
++SPU__X8_INLINE u128 spu_fs(u128 a, u128 b) { return spu__x8_rz_fa(a, b, 0x80000000u); }
++SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) { return spu__x8_rz_fm(a, b); }
++SPU__X8_INLINE u128 spu_fma(u128 a, u128 b, u128 c)  { return spu__x8_rz_fma(a, b, c, 0, 0); }            /* a*b + c */
++SPU__X8_INLINE u128 spu_fms(u128 a, u128 b, u128 c)  { return spu__x8_rz_fma(a, b, c, 0, 0x80000000u); }  /* a*b - c */
++SPU__X8_INLINE u128 spu_fnms(u128 a, u128 b, u128 c) { return spu__x8_rz_fma(a, b, c, 0x80000000u, 0); }  /* c - a*b */
++#else
++SPU__X8_INLINE u128 spu_fa(u128 a, u128 b) { return spu__x8_fa(a, b, 0); }
++SPU__X8_INLINE u128 spu_fs(u128 a, u128 b) { return spu__x8_fa(a, b, 0x80000000u); }
++SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) { return spu__x8_fm(a, b); }
+ SPU__X8_INLINE u128 spu_fma(u128 a, u128 b, u128 c)  { return spu__x8_fma(a, b, c, 0, 0); }            /* a*b + c */
+ SPU__X8_INLINE u128 spu_fms(u128 a, u128 b, u128 c)  { return spu__x8_fma(a, b, c, 0, 0x80000000u); }  /* a*b - c */
+ SPU__X8_INLINE u128 spu_fnms(u128 a, u128 b, u128 c) { return spu__x8_fma(a, b, c, 0x80000000u, 0); }  /* c - a*b */
++#endif
+ #elif defined(__SSE4_1__) && !defined(SPU_SCALAR_HELPERS)
+ /* The AVX2 form above with SSE4.1 only (the default x86-64 build), each f64x4 step done as two
+  * f64x2 halves: lanes 0-1 and lanes 2-3 widened exactly, the same operation, the 29 low
+@@ -1513,6 +1615,22 @@ static inline void spu__fpcr_put(uint64_t v) { __asm__ volatile("msr fpcr, %0" :
+     if (__builtin_expect(m == 0, 1)) return f##_h_(a, b, c); \
+     spu__fpcr_put(0); __asm__ volatile("" : "+m"(a), "+m"(b), "+m"(c)); u128 r = f##_h_(a, b, c); \
+     __asm__ volatile("" : "+m"(r)); spu__fpcr_put(m); return r; }
++#elif defined(__x86_64__) || defined(_M_X64)
++/* x86 (spu-perf 0104, from PR #632): SPU_MXCSR_RZFZ (rounding control, FTZ, DAZ) cleared for the op, the exception
++ * masks and flags kept; the same empty asm statements hold the op between the two writes. */
++#include <xmmintrin.h>
++#define SPU__DP_RN1(f) static inline u128 f(u128 a) { const unsigned m = _mm_getcsr(); \
++    if (__builtin_expect(!(m & SPU_MXCSR_RZFZ), 1)) return f##_h_(a); \
++    _mm_setcsr(m & ~SPU_MXCSR_RZFZ); __asm__ volatile("" : "+m"(a)); u128 r = f##_h_(a); \
++    __asm__ volatile("" : "+m"(r)); _mm_setcsr(m); return r; }
++#define SPU__DP_RN2(f) static inline u128 f(u128 a, u128 b) { const unsigned m = _mm_getcsr(); \
++    if (__builtin_expect(!(m & SPU_MXCSR_RZFZ), 1)) return f##_h_(a, b); \
++    _mm_setcsr(m & ~SPU_MXCSR_RZFZ); __asm__ volatile("" : "+m"(a), "+m"(b)); u128 r = f##_h_(a, b); \
++    __asm__ volatile("" : "+m"(r)); _mm_setcsr(m); return r; }
++#define SPU__DP_RN3(f) static inline u128 f(u128 a, u128 b, u128 c) { const unsigned m = _mm_getcsr(); \
++    if (__builtin_expect(!(m & SPU_MXCSR_RZFZ), 1)) return f##_h_(a, b, c); \
++    _mm_setcsr(m & ~SPU_MXCSR_RZFZ); __asm__ volatile("" : "+m"(a), "+m"(b), "+m"(c)); u128 r = f##_h_(a, b, c); \
++    __asm__ volatile("" : "+m"(r)); _mm_setcsr(m); return r; }
+ #else
+ #define SPU__DP_RN1(f) static inline u128 f(u128 a) { return f##_h_(a); }
+ #define SPU__DP_RN2(f) static inline u128 f(u128 a, u128 b) { return f##_h_(a, b); }
+diff --git a/runtime/spu/tests/test_spu_float_exact.c b/runtime/spu/tests/test_spu_float_exact.c
+index 4a39b21..ac6f8a5 100644
+--- a/runtime/spu/tests/test_spu_float_exact.c
++++ b/runtime/spu/tests/test_spu_float_exact.c
+@@ -10,6 +10,9 @@
+  *     2^128, cancellation in fa/fs and fma (z close to -x*y), fma sums rounded onto a 24-bit
+  *     boundary, wide exponent gaps, zeros of every kind, extended-range words, raw words.
+  * Build (arm64; x86 with -msse4.1 for the SSE4.1 form, or -mavx2 -mfma for the AVX2 form):
++ * on x86 each build also runs the passes again in SPU_FLOAT_RZ's MXCSR mode (spu-perf 0104, from PR #632):
++ * the exact forms (SSE4.1, scalar, AVX2) must stay exact in it; built with -mavx2 -DSPU_FLOAT_RZ_FORCE the AVX2
++ * forms are the native ones and only that pass runs.
+  *   cc -O2 -I runtime/spu -I include runtime/spu/tests/test_spu_float_exact.c -lm -o t && ./t [scale]
+  * scale (default 1) multiplies the pass-3 size: 1 = 64M vectors (256M lanes). */
+ #include "spu_helpers.h"
+@@ -111,7 +114,7 @@ static void gen_lane(int kind, uint32_t* x, uint32_t* y, uint32_t* z)
+     }
+ }
+ 
+-static int all_passes(long scale, const char* mode)
++static __attribute__((noinline)) int all_passes(long scale, const char* mode)
+ {
+     s_bad = 0; s_lanes = 0;
+     printf("test_spu_float_exact: FPCR %s\n", mode);
+@@ -170,8 +173,21 @@ static int all_passes(long scale, const char* mode)
+ }
+ 
+ #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
++#define TEST_RZ 1
+ static uint64_t fpcr_get(void) { uint64_t v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
+ static void fpcr_set(uint64_t v) { __asm__ volatile("msr fpcr, %0" :: "r"(v)); }
++#define FPCR_DEFAULT 0
++#define FPCR_RZ SPU_FPCR_RZFZ
++#elif defined(__x86_64__) || defined(_M_X64)
++/* MXCSR, as spu_run_with_halt sets it with SPU_FLOAT_RZ=1, and the flag the AVX2 forms read */
++#define TEST_RZ 1
++static unsigned s_csr0;
++static uint64_t fpcr_get(void) { return _mm_getcsr() & ~0x3Fu; }   /* without the sticky flags */
++static void fpcr_set(uint64_t v) { _mm_setcsr((unsigned)v); g_spu_float_rz = ((unsigned)v & SPU_MXCSR_RZFZ) != 0; }
++#define FPCR_DEFAULT s_csr0
++#define FPCR_RZ (s_csr0 | SPU_MXCSR_RZFZ)
++#endif
++#if TEST_RZ
+ /* SPU_FLOAT_RZ: double precision and frds must give the default-FPCR answer on a thread whose
+  * FPCR is round toward zero with flush-to-zero; FPCR must be back afterwards. */
+ static long dp_under_rz(long n)
+@@ -190,13 +206,13 @@ static long dp_under_rz(long n)
+         want[0] = spu_dfa(a, b); want[1] = spu_dfs(a, b); want[2] = spu_dfm(a, b);
+         want[3] = spu_dfma(a, b, c); want[4] = spu_dfms(a, b, c); want[5] = spu_dfnms(a, b, c);
+         want[6] = spu_dfnma(a, b, c); want[7] = spu_frds(a);
+-        fpcr_set(SPU_FPCR_RZFZ);
++        fpcr_set(FPCR_RZ);
+         got[0] = spu_dfa(a, b); got[1] = spu_dfs(a, b); got[2] = spu_dfm(a, b);
+         got[3] = spu_dfma(a, b, c); got[4] = spu_dfms(a, b, c); got[5] = spu_dfnms(a, b, c);
+         got[6] = spu_dfnma(a, b, c); got[7] = spu_frds(a);
+         const uint64_t after = fpcr_get();
+-        fpcr_set(0);
+-        if (after != SPU_FPCR_RZFZ) bad++;
++        fpcr_set(FPCR_DEFAULT);
++        if (after != FPCR_RZ) bad++;
+         for (int k = 0; k < 8; k++) bad += memcmp(&want[k], &got[k], 16) != 0;
+     }
+     return bad;
+@@ -206,13 +222,21 @@ static long dp_under_rz(long n)
+ int main(int argc, char** argv)
+ {
+     const long scale = argc > 1 ? atol(argv[1]) : 1;
++#if defined(SPU_FLOAT_RZ_FORCE)
++    /* the native forms (spu-perf 0104) are only valid in SPU_FLOAT_RZ's MXCSR mode: no round-to-nearest pass */
++    int rc = 0;
++#else
+     int rc = all_passes(scale, "default (round to nearest)");
+-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
++#endif
++#if TEST_RZ
+     /* SPU_FLOAT_RZ: the same passes on a thread running round toward zero with flush-to-zero,
+      * where spu_fa.. take their native form. */
+-    fpcr_set(SPU_FPCR_RZFZ);
++#if defined(__x86_64__) || defined(_M_X64)
++    s_csr0 = _mm_getcsr() & ~0x3Fu;
++#endif
++    fpcr_set(FPCR_RZ);
+     rc |= all_passes(scale, "round toward zero, flush-to-zero (SPU_FLOAT_RZ)");
+-    fpcr_set(0);
++    fpcr_set(FPCR_DEFAULT);
+     const long dbad = dp_under_rz(4L * 1000 * 1000);
+     printf("test_spu_float_exact: double precision under SPU_FLOAT_RZ: %ld mismatches\n", dbad);
+     rc |= dbad != 0;

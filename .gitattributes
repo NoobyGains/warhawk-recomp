@@ -1,0 +1,3 @@
+# The patches must stay byte-exact: some of them change files that use CRLF line endings.
+*.patch -text
+*.webp binary

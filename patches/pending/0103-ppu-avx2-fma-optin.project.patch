@@ -1,0 +1,123 @@
+spu-perf 0103: opt-in PORT_PPU_FMA: lifted PPU code with -mavx2 -mfma, contraction off (default OFF)
+
+Tree: PROJECT (work\port-0150\project), APPLY AFTER 0100 (it extends 0100's start-up CPU check). git apply
+--check OK on today's project + 0100 (either 0100 version). Needs toolkit 0102 for the main gain.
+Status: NOT RUN in the game. OFF (default): PPU command lines byte-identical to 0100. ON: recompiles every
+lifted PPU TU (same as 0102 does anyway, so turn it on in the same build to pay the rebuild once).
+Symptom/cause: see 0102. With 0102 alone vmaddfp/vnmsubfp use the exact double method (~16 instructions);
+  with FMA in the target they are one vfmadd*ps each. The scalar PPC fmadd family (ppu_fmadd_core, inline in
+  every lifted TU) calls the CRT fma(); with FMA it is one vfmadd*sd.
+Fix: option PORT_PPU_FMA (default OFF). ON + x86-64 + clang/GCC: the lifted PPU sources get "-mavx2 -mfma" and,
+  for clang-cl, "/clang:-ffp-contract=off" (the bare spelling is ignored by clang-cl, and the /w these TUs carry
+  also hides -Werror=unknown-argument: probe in this lane, exit 0 either order). main.cpp gets -DPORT_PPU_FMA=1
+  and its start-up check also requires CPUID.1:ECX.FMA[12] (message names both options).
+Results-neutral because: (1) contraction is off (probe: evidence\clangcl-contract-probe.txt); a lifted TU
+  compiled with and without the guard has the same FMA count here (evidence\0103-vfmadd-counts.txt:
+  ppu_recomp_041 1193 ps + 8 sd both ways, all from explicit fma()/_mm_fmadd_ps), so the guard is a backstop;
+  (2) explicit fma()/fmaf() = hardware: tests\fma_crt_hw, UCRT fma/fmaf vs vfmadd on 100,000,000 cases
+  (raw, mid range, cancellation, midpoints, subnormal/zero/inf), 0 mismatches (evidence\0103-fma-crt-vs-hw.txt);
+  (3) 0102's FMA form vs the pristine scalar header built WITHOUT FMA: 0 mismatches (evidence\0102-xver-fma.txt);
+  test_vmx_float_simd FMA form 0 mismatches.
+Check: python -I -B tools\check_ppu_flags.py <build dir> --expect-fma  (OFF build: FAIL "no -mfma"; ON: PASS,
+  64 lifted objects with -mavx2 -mfma /clang:-ffp-contract=off, main.cpp -DPORT_PPU_FMA=1 -DPORT_SPU_AVX2=1).
+  Without --expect-fma it only enforces "never FMA without the guard".
+Build: cmake -DPORT_PPU_FMA=ON (cand-build.cmd: add the -D line), full PPU recompile; ppu_recomp_041 compiled
+  here in 18 s with 0102 + FMA (15 s before 0102), main.cpp compiles.
+Benchmark: see 0102 (generated program: old 2493 ns, 0102 711 ns, 0102+0103 238 ns).
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index afb60dc..1ea9aa4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -319,13 +319,31 @@ endif()
+ #     default; a PPC fmadd is spelt as one where the lifter means one.
+ #   - /bigobj on MSVC. A single lifted file routinely passes the 65,536-section
+ #     limit of the default object format.
++#   - PORT_PPU_FMA (spu-perf 0103, default OFF): -mavx2 -mfma, so the VMX
++#     vmaddfp/vnmsubfp helpers (runtime/ppu/ppu_vmx.h, four lanes since 0102)
++#     are one vfmadd per instruction and the scalar fmadd family's fma() is one
++#     instruction instead of a CRT call. Both are fmaf/fma exactly (one
++#     rounding, IEEE), so no result changes -- PROVIDED nothing else fuses:
++#     contraction goes off with it, in the spelling clang-cl honours (it
++#     ignores a bare -ffp-contract=off, and /w would hide that warning here).
++#     main.cpp then checks the CPU for FMA as well as AVX2 at start-up.
++#     Changing it recompiles every lifted PPU TU.
++option(PORT_PPU_FMA "Compile the lifted PPU code with AVX2+FMA (contraction off; the CPU is checked at start-up)" OFF)
+ if(MSVC)
+-    set_source_files_properties(${RECOMP_SOURCES} PROPERTIES
+-        COMPILE_OPTIONS "/w;/bigobj")
++    set(PORT_PPU_COMPILE_OPTIONS "/w;/bigobj")
+ else()
+-    set_source_files_properties(${RECOMP_SOURCES} PROPERTIES
+-        COMPILE_OPTIONS "-w;-ffp-contract=off")
++    set(PORT_PPU_COMPILE_OPTIONS "-w;-ffp-contract=off")
+ endif()
++if(PORT_PPU_FMA AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64|amd64)$" AND
++   CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
++    list(APPEND PORT_PPU_COMPILE_OPTIONS "-mavx2" "-mfma")
++    if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
++        list(APPEND PORT_PPU_COMPILE_OPTIONS "/clang:-ffp-contract=off")
++    endif()
++    set_property(SOURCE main.cpp APPEND PROPERTY COMPILE_DEFINITIONS PORT_PPU_FMA=1)
++    message(STATUS "Lifted PPU:      AVX2+FMA, contraction off (PORT_PPU_FMA=ON)")
++endif()
++set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_OPTIONS "${PORT_PPU_COMPILE_OPTIONS}")
+ 
+ # ---------------------------------------------------------------------------
+ # Build extensions (optional; see cmake/PortExtensions.cmake)
+diff --git a/main.cpp b/main.cpp
+index 8ca00eb..d0c11fc 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -426,10 +426,11 @@ static void port_extension_stop_once(void)
+     if (auto stop = port_extension()->stop) stop();
+ }
+ 
+-#if defined(PORT_SPU_AVX2) && (defined(_M_X64) || defined(__x86_64__))
+-/* spu-perf 0100: the lifted SPU images are compiled with -mavx2 (CMakeLists.txt, PORT_SPU_AVX2), so a CPU or an
+- * OS without AVX2 would fault in the first SPU job. Check once, here, and say so. CPUID.1:ECX OSXSAVE (27) and
+- * AVX (28), XCR0 bits 1-2 (the OS saves XMM and YMM state), CPUID.(7,0):EBX AVX2 (5). This function itself is
++#if (defined(PORT_SPU_AVX2) || defined(PORT_PPU_FMA)) && (defined(_M_X64) || defined(__x86_64__))
++/* spu-perf 0100/0103: the lifted SPU images (PORT_SPU_AVX2) and, optionally, the lifted PPU code (PORT_PPU_FMA)
++ * are compiled with -mavx2 [-mfma] (CMakeLists.txt), so a CPU or an OS without them would fault in the first SPU
++ * job or the first VMX instruction. Check once, here, and say so. CPUID.1:ECX FMA (12), OSXSAVE (27) and AVX
++ * (28), XCR0 bits 1-2 (the OS saves XMM and YMM state), CPUID.(7,0):EBX AVX2 (5). This function itself is
+  * compiled without AVX, like the rest of this file. */
+ #if defined(_MSC_VER)
+ #include <intrin.h>
+@@ -442,11 +443,17 @@ static bool port_cpu_has_avx2()
+     if (r[0] < 7) return false;
+     __cpuid(r, 1);
+     if (!(r[2] & (1 << 27)) || !(r[2] & (1 << 28))) return false;
++#if defined(PORT_PPU_FMA)
++    if (!(r[2] & (1 << 12))) return false;
++#endif
+     if ((_xgetbv(0) & 6) != 6) return false;
+     __cpuidex(r, 7, 0);
+     return (r[1] & (1 << 5)) != 0;
+ #else
+     __builtin_cpu_init();
++#if defined(PORT_PPU_FMA)
++    if (!__builtin_cpu_supports("fma")) return false;
++#endif
+     return __builtin_cpu_supports("avx2");
+ #endif
+ }
+@@ -454,11 +461,15 @@ static bool port_cpu_has_avx2()
+ 
+ int main(int argc, char** argv)
+ {
+-#if defined(PORT_SPU_AVX2) && (defined(_M_X64) || defined(__x86_64__))
++#if (defined(PORT_SPU_AVX2) || defined(PORT_PPU_FMA)) && (defined(_M_X64) || defined(__x86_64__))
+     if (!port_cpu_has_avx2()) {
+         static const char msg[] =
++#if defined(PORT_PPU_FMA)
++            "This build needs a CPU with AVX2 and FMA (Intel Haswell / AMD Zen or newer).\n"
++#else
+             "This build needs a CPU with AVX2 (Intel Haswell / AMD Zen or newer).\n"
+-            "Rebuild with -DPORT_SPU_AVX2=OFF to run on this machine.";
++#endif
++            "Rebuild with -DPORT_SPU_AVX2=OFF -DPORT_PPU_FMA=OFF to run on this machine.";
+         fprintf(stderr, "ERROR: %s\n", msg);
+ #ifdef _WIN32
+         MessageBoxA(nullptr, msg, "WarhawkRecomp", MB_OK | MB_ICONERROR);

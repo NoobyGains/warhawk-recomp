@@ -1,0 +1,1528 @@
+From 62c360532bc2b7603ea61fc1f609eab630b58e81 Mon Sep 17 00:00:00 2001
+From: integration <integration@local>
+Date: Sat, 28 Nov 2026 14:40:06 +0000
+Subject: [PATCH 07/15] renderer 0071 async shader builds (c4059509)
+
+---
+ libs/video/rsx_d3d12_backend.c            | 596 ++++++++++++++++++++--
+ libs/video/tests/test_d3d12_async_pso.c   | 305 +++++++++++
+ libs/video/tests/test_d3d12_async_queue.c | 281 ++++++++++
+ tools/test_d3d12_async_pso.py             |  49 ++
+ tools/test_d3d12_async_queue.py           |  49 ++
+ 5 files changed, 1236 insertions(+), 44 deletions(-)
+ create mode 100644 libs/video/tests/test_d3d12_async_pso.c
+ create mode 100644 libs/video/tests/test_d3d12_async_queue.c
+ create mode 100644 tools/test_d3d12_async_pso.py
+ create mode 100644 tools/test_d3d12_async_queue.py
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index d460508..3994df8 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -648,6 +648,7 @@ typedef struct {
+     u32 hash;               /* FNV-1a of the ucode */
+     ID3DBlob* vs;
+     int uses_c03;
++    struct ShaderJob* job;  /* 0071: the build in flight (vs stays NULL until the walker adopts it) */
+ } VPVSEntry;
+ #define VP_VS_CACHE 512 /* wave uses 5+ distinct VPs; at 4 the cache
+                          * thrashed every frame and eviction shifted slots
+@@ -686,6 +687,8 @@ typedef struct {
+     u32 alpha_cmp;          /* alpha test function 0..7, 7 = none (PSO key) */
+     float alpha_ref;        /* the reference, baked into a literal-constants program only (PSO key then) */
+     ID3D12PipelineState* pso;
++    struct ShaderJob* job;  /* 0071: the build in flight (pso NULL until the walker adopts it) */
++    int fail;               /* 0071: FPNULL_* of a build that failed (kept, not rebuilt every draw) */
+ } VPFPEntry;
+ /* Guest-FP PSO cache. 16 entries thrashed badly: this title needs far more
+  * distinct (fp, vs, blend, rt, cmask, ucode-hash) combinations than that in a
+@@ -3535,24 +3538,31 @@ static double cmp_now_ms(void)
+ }
+ static u32 s_cmp_n, s_cmp_logged, s_perf_cmp_n;
+ static double s_cmp_total_ms, s_perf_cmp_ms;
++static SRWLOCK s_cmp_lock = SRWLOCK_INIT;   /* 0071: the counters above; the build workers note their builds too */
++static __declspec(thread) int s_on_worker;   /* 0071: this thread is a shader build worker */
+ static int cmp_log_min_ms(void)
+ {
+     static int v = -1000;
+     if (v == -1000) { const char* e = getenv("RSX_COMPILE_LOG_MS"); v = (e && *e) ? atoi(e) : 20; }
+     return v;
+ }
+-static int s_shc_last_hit;   /* 0065: set by guest_compile (the shader cache, below) */
++static __declspec(thread) int s_shc_last_hit;   /* 0065: set by guest_compile (the shader cache, below); per thread since 0071 */
+ static void compile_note(const char* kind, u32 prog, double t0_ms)
+ {
+     const double ms = cmp_now_ms() - t0_ms;
+     if (s_shc_last_hit && (!strcmp(kind, "vs") || !strcmp(kind, "fs") || !strcmp(kind, "vs fallback"))) return;   /* 0065 */
+-    s_cmp_n++; s_cmp_total_ms += ms; s_perf_cmp_n++; s_perf_cmp_ms += ms;
+     const int min_ms = cmp_log_min_ms();
+-    if (min_ms < 0 || ms < (double)min_ms || s_cmp_logged >= 400) return;
+-    s_cmp_logged++;
++    AcquireSRWLockExclusive(&s_cmp_lock);   /* 0071 */
++    s_cmp_n++; s_cmp_total_ms += ms; s_perf_cmp_n++; s_perf_cmp_ms += ms;
++    const u32 cmp_n = s_cmp_n; const double cmp_total = s_cmp_total_ms;
++    const int say = !(min_ms < 0 || ms < (double)min_ms || s_cmp_logged >= 400);
++    if (say) s_cmp_logged++;
++    ReleaseSRWLockExclusive(&s_cmp_lock);
++    if (!say) return;
+     extern unsigned long long ps3_ms_now(void);
+-    fprintf(stderr, "[COMPILE] %s prog 0x%08X %.1f ms frame %llu t=%llu (#%u, %.0f ms in all)%c", kind, prog, ms,
+-            (unsigned long long)s_d3d.frame_count, ps3_ms_now(), s_cmp_n, s_cmp_total_ms, 10);   /* 0072: the frame number */
++    fprintf(stderr, "[COMPILE] %s prog 0x%08X %.1f ms frame %llu t=%llu (#%u, %.0f ms in all)%s%c", kind, prog, ms,
++            (unsigned long long)s_d3d.frame_count, ps3_ms_now(), cmp_n, cmp_total,   /* 0072: the frame number */
++            s_on_worker ? " (on a build worker)" : "", 10);   /* 0071 */
+ }
+ /* 0065: compiled guest shaders on disk (D3D12_SHADER_CACHE=<file>; unset or "0": off, nothing changes). The decompiled HLSL of
+  * a guest vertex or fragment program is compiled with D3DCompile on the frame's thread the first time a draw needs it (9203 logs
+@@ -3568,7 +3578,8 @@ static ShcEntry* s_shc;                 /* open addressing, s_shc_cap slots (a p
+ static u32 s_shc_cap, s_shc_n, s_shc_hits, s_shc_compiled, s_perf_shc_hits;
+ static FILE* s_shc_file;
+ static int s_shc_on = -1;               /* -1 = not opened yet */
+-static int s_shc_last_hit;              /* the last guest_compile came from the cache (9203 does not count it as a compile) */
++/* s_shc_last_hit (declared above with 9203's compile_note; per thread since 0071): the last guest_compile on this thread came from
++ * the cache (9203 does not count it as a compile) */
+ static SRWLOCK s_shc_lock = SRWLOCK_INIT;
+ static const char s_shc_magic[8] = { 'W', 'H', 'S', 'H', 'C', '0', '0', '1' };
+ 
+@@ -3685,6 +3696,28 @@ static UINT guest_compile_flags(void)
+     default: return 0;   /* D3DCOMPILE_OPTIMIZATION_LEVEL1 is 0 */
+     }
+ }
++static void guest_keys(const char* src, size_t len, const char* target, u64* k1, u64* k2)
++{
++    shc_keys(src, len, target, k1, k2);
++    const UINT fl = guest_compile_flags();   /* 0072: a non-default level is a different program; level 1 keys unchanged */
++    if (fl) { *k1 = (*k1 ^ fl) * 1099511628211ull; *k2 = (*k2 ^ ((u64)fl << 17)) * 0xFF51AFD7ED558CCDull; }
++}
++/* 0071: the 0065 cache only, no compile: 1 and an AddRef'd blob when the program is there (a warm run needs no build job). */
++static int guest_compile_cached(const char* src, size_t len, const char* target, ID3DBlob** out)
++{
++    *out = NULL;
++    int hit = 0;
++    AcquireSRWLockExclusive(&s_shc_lock);
++    if (s_shc_on < 0) shc_open();
++    if (s_shc_on && s_shc_cap) {
++        u64 k1 = 0, k2 = 0;
++        guest_keys(src, len, target, &k1, &k2);
++        ShcEntry* e = shc_slot(k1, k2, (u32)len);
++        if (e && e->blob) { e->blob->lpVtbl->AddRef(e->blob); *out = e->blob; s_shc_hits++; s_perf_shc_hits++; hit = 1; }
++    }
++    ReleaseSRWLockExclusive(&s_shc_lock);
++    return hit;
++}
+ /* D3DCompile (entry "main", flags from guest_compile_flags) for a guest program, through the cache. */
+ static HRESULT guest_compile(const char* src, size_t len, const char* name, const char* target, ID3DBlob** out, ID3DBlob** err)
+ {
+@@ -3694,9 +3727,7 @@ static HRESULT guest_compile(const char* src, size_t len, const char* name, cons
+     AcquireSRWLockExclusive(&s_shc_lock);
+     if (s_shc_on < 0) shc_open();
+     if (s_shc_on) {
+-        shc_keys(src, len, target, &k1, &k2);
+-        { const UINT fl = guest_compile_flags();   /* 0072: a non-default level is a different program; level 1 keys unchanged */
+-          if (fl) { k1 = (k1 ^ fl) * 1099511628211ull; k2 = (k2 ^ ((u64)fl << 17)) * 0xFF51AFD7ED558CCDull; } }
++        guest_keys(src, len, target, &k1, &k2);   /* 0065 key + 0072 level (0071: shared with guest_compile_cached) */
+         ShcEntry* e = s_shc_cap ? shc_slot(k1, k2, (u32)len) : NULL;
+         if (e && e->blob) {
+             e->blob->lpVtbl->AddRef(e->blob);
+@@ -3717,6 +3748,337 @@ static HRESULT guest_compile(const char* src, size_t len, const char* name, cons
+     ReleaseSRWLockExclusive(&s_shc_lock);
+     return hr;
+ }
++/* 0071 (D3D12_ASYNC_SHADERS=n, 1-8 workers; unset or 0 = off: every decision as before): the guest vertex programs, pixel
++ * shaders and fragment-program pipelines are built on worker threads instead of on the thread that walks and replays the FIFO,
++ * which otherwise stops for each one (run 165: 35 builds, 1651 ms at the P2 spawn, with the flash frames inside that stall).
++ * The approach is ps3recomp PR #584's (MIT; this code is our own): a draw whose program is not built yet is skipped for that
++ * frame instead of stalling it, and drawn from the frame its build lands in.
++ *   - The walker still decompiles (cheap, and the debug switches act on the text there) and builds the pipeline description;
++ *     a job carries copies of both plus references to the VS blob, the root signature and the device. Workers touch only
++ *     their job and the 0065 cache (under s_shc_lock); the walker adopts a finished job into the caches.
++ *   - A vertex program already in the 0065 cache is used at once (no job, no skipped frame on a warm run).
++ *   - The draw pass may wait for a build D3D12_ASYNC_WAIT_MS (default 3, at most 16) per 16 ms of wall clock. A draw into a
++ *     main-memory target that is written back to the guest (rt_wb_plan: the exposure-analysis targets read by SPU job 215)
++ *     waits as long as its build takes, so that analysis never sees a picture with draws missing. Other draws still building
++ *     are skipped (never drawn flat with the fallback shader) and counted in [ASYNC] lines.
++ *   - Entries still building are never evicted. A build that fails stays failed (logged once on the walker, not rebuilt).
++ *   - Workers are joined before the device is released (both shutdown paths) and at exit (atexit: exit() runs it while the
++ *     other threads still live; ExitProcess would kill a worker inside the cache lock or a half-written record).
++ * Shared with the workers: 0065's table (s_shc_lock), 9203's counters (s_cmp_lock), s_shc_last_hit (per thread). D3DCompile and
++ * CreateGraphicsPipelineState from several threads are what PR #584 and engines do; here checked on WARP only (host test). */
++#define RSX_ASYNC_0071 1
++enum { SJ_QUEUED = 0, SJ_RUNNING, SJ_DONE, SJ_FAILED, SJ_CANCELLED };
++enum { SJ_FAIL_NONE = 0, SJ_FAIL_COMPILE, SJ_FAIL_PSO };
++typedef struct ShaderJob ShaderJob;
++struct ShaderJob {
++    void (*run)(ShaderJob*);
++    volatile LONG refs;
++    volatile LONG state;                     /* SJ_*: changed under s_sj_lock, so a waiter cannot miss the wake-up */
++    int kind;                                /* 'v' vertex program, 'f' fragment program + pipeline, 't' host test */
++    u32 prog;                                /* the program's hash or address (logs) */
++    char* src; size_t len;                   /* the HLSL, copied */
++    const char* name; const char* target;
++    ID3DBlob* blob;                          /* the compiled program (the VS, or the fragment program's pixel shader) */
++    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;   /* 'f': the walker's description; layout, VS, root signature: the job's own */
++    D3D12_INPUT_ELEMENT_DESC il[16];         /* (semantic names must be string literals) */
++    ID3DBlob* vs_ref; ID3D12RootSignature* root_ref; ID3D12Device* dev_ref;
++    ID3D12PipelineState* pso;
++    HRESULT hr; int fail;                    /* SJ_FAIL_* */
++    char err[512];
++    double t_submit, t_start, t_done;
++    int test_i; void* test_p;                /* host tests */
++    ShaderJob* next;
++};
++static SRWLOCK s_sj_lock = SRWLOCK_INIT;
++static CONDITION_VARIABLE s_sj_work = CONDITION_VARIABLE_INIT, s_sj_done = CONDITION_VARIABLE_INIT;
++static ShaderJob *s_sj_head, *s_sj_tail;
++static HANDLE s_sj_threads[8];
++static int s_sj_nthreads, s_sj_started;
++static volatile LONG s_sj_stop;
++static u32 s_sj_queued, s_sj_running;            /* under s_sj_lock */
++static volatile LONG s_sj_allocs, s_sj_frees;    /* job objects made and freed (the host tests check they match) */
++static ShaderJob* s_async_pending;               /* the build the last FPNULL_PENDING waits for (a cache entry holds it) */
++static double s_async_win_t0, s_async_win_left;  /* the wait window: D3D12_ASYNC_WAIT_MS per 16 ms of wall clock */
++static u32 s_async_skip_batch, s_async_skip_total, s_async_waits_batch, s_async_settled, s_async_lines;
++static u32 s_async_skip_screen, s_async_skip_off, s_async_skip_depth;   /* this batch's skips: display, offscreen colour, depth-only */
++static u32 s_async_fp_seen[256]; static int s_async_fp_n;               /* programs whose first skip has been named */
++static double s_async_wait_batch_ms, s_async_latency_ms;
++
++static int async_workers(void)
++{
++    static int v = -1;
++    if (v < 0) { const char* e = getenv("D3D12_ASYNC_SHADERS"); const int n = (e && *e) ? atoi(e) : 0; v = n < 0 ? 0 : n > 8 ? 8 : n; }
++    return v;
++}
++static double async_wait_ms(void)
++{
++    static double v = -1.0;
++    if (v < 0.0) { const char* e = getenv("D3D12_ASYNC_WAIT_MS"); const double x = (e && *e) ? atof(e) : 3.0; v = x < 0.0 ? 0.0 : x > 16.0 ? 16.0 : x; }
++    return v;
++}
++/* D3D12_ASYNC_SKIP=screen: only draws to the display may be skipped; every offscreen or depth-only draw waits for its build like
++ * a written-back one (a pass rendered once into a reused target is then never lost). Default: skip any draw but the written-back. */
++static int async_skip_screen_only(void)
++{
++    static int v = -1;
++    if (v < 0) { const char* e = getenv("D3D12_ASYNC_SKIP"); v = (e && !strcmp(e, "screen")) ? 1 : 0; }
++    return v;
++}
++static LONG sj_state(ShaderJob* j) { return InterlockedCompareExchange(&j->state, -1, -1); }
++static void sj_release(ShaderJob* j)
++{
++    if (!j || InterlockedDecrement(&j->refs) != 0) return;
++    if (j->blob) j->blob->lpVtbl->Release(j->blob);
++    if (j->pso) j->pso->lpVtbl->Release(j->pso);
++    if (j->vs_ref) j->vs_ref->lpVtbl->Release(j->vs_ref);
++    if (j->root_ref) j->root_ref->lpVtbl->Release(j->root_ref);
++    if (j->dev_ref) j->dev_ref->lpVtbl->Release(j->dev_ref);
++    free(j->src); free(j);
++    InterlockedIncrement(&s_sj_frees);
++}
++static ShaderJob* sj_new(int kind, u32 prog, const char* src, size_t len, const char* name, const char* target,
++                         void (*run)(ShaderJob*))
++{
++    ShaderJob* j = (ShaderJob*)calloc(1, sizeof *j);
++    if (!j) return NULL;
++    j->src = (char*)malloc(len + 1);
++    if (!j->src) { free(j); return NULL; }
++    if (len) memcpy(j->src, src, len);
++    j->src[len] = 0; j->len = len;
++    j->refs = 1;                             /* the creator's: the cache entry */
++    j->state = SJ_QUEUED; j->kind = kind; j->prog = prog; j->name = name; j->target = target; j->run = run;
++    InterlockedIncrement(&s_sj_allocs);
++    return j;
++}
++static DWORD WINAPI sj_worker(LPVOID arg)
++{
++    (void)arg;
++    s_on_worker = 1;
++    for (;;) {
++        AcquireSRWLockExclusive(&s_sj_lock);
++        while (!s_sj_head && !s_sj_stop) SleepConditionVariableSRW(&s_sj_work, &s_sj_lock, INFINITE, 0);
++        if (s_sj_stop) { ReleaseSRWLockExclusive(&s_sj_lock); return 0; }   /* async_shutdown cancels what is queued */
++        ShaderJob* j = s_sj_head;
++        s_sj_head = j->next; if (!s_sj_head) s_sj_tail = NULL;
++        j->next = NULL; s_sj_queued--; s_sj_running++;
++        InterlockedExchange(&j->state, SJ_RUNNING);
++        ReleaseSRWLockExclusive(&s_sj_lock);
++        j->t_start = cmp_now_ms();
++        j->run(j);
++        j->t_done = cmp_now_ms();
++        AcquireSRWLockExclusive(&s_sj_lock);
++        s_sj_running--;
++        InterlockedExchange(&j->state, (SUCCEEDED(j->hr) && !j->fail) ? SJ_DONE : SJ_FAILED);
++        ReleaseSRWLockExclusive(&s_sj_lock);
++        WakeAllConditionVariable(&s_sj_done);
++        sj_release(j);                       /* the queue's reference */
++    }
++}
++static void async_shutdown(int drop_entries);
++static void async_atexit(void) { async_shutdown(0); }   /* the walker may still run: join only, leave its caches alone */
++/* Starts the workers on first use; 0 = build synchronously (off, stopped, or no thread could be made). */
++static int async_on(void)
++{
++    if (s_sj_stop || async_workers() <= 0) return 0;
++    if (!s_sj_started) {
++        s_sj_started = 1;
++        (void)guest_compile_flags(); (void)cmp_log_min_ms(); (void)async_wait_ms(); (void)async_skip_screen_only();   /* read before any worker */
++        const int n = async_workers();
++        for (int i = 0; i < n; i++) {
++            HANDLE h = CreateThread(NULL, 4u << 20, sj_worker, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
++            if (h) s_sj_threads[s_sj_nthreads++] = h;
++        }
++        if (s_sj_nthreads) atexit(async_atexit);
++        fprintf(stderr, "[ASYNC] %d of %d shader build workers started (D3D12_ASYNC_SHADERS); the draw pass waits up to %.1f ms per 16 ms; "
++                        "skipped while building: %s%c", s_sj_nthreads, n, async_wait_ms(),
++                async_skip_screen_only() ? "draws to the display only (D3D12_ASYNC_SKIP=screen)" : "any draw but those into written-back targets", 10);
++    }
++    return s_sj_nthreads > 0;
++}
++static void sj_submit(ShaderJob* j)
++{
++    InterlockedIncrement(&j->refs);          /* the queue's */
++    j->t_submit = cmp_now_ms();
++    AcquireSRWLockExclusive(&s_sj_lock);
++    if (s_sj_stop) {
++        InterlockedExchange(&j->state, SJ_CANCELLED);
++        ReleaseSRWLockExclusive(&s_sj_lock);
++        WakeAllConditionVariable(&s_sj_done);
++        sj_release(j);
++        return;
++    }
++    if (s_sj_tail) s_sj_tail->next = j; else s_sj_head = j;
++    s_sj_tail = j; s_sj_queued++;
++    ReleaseSRWLockExclusive(&s_sj_lock);
++    WakeConditionVariable(&s_sj_work);
++}
++/* 1 = the job finished (done, failed or cancelled) within ms. A short wait polls: the system timer here may tick at 15.6 ms
++ * (the runtime does not raise its resolution), and a timed sleep would round 3 ms up to that. A long wait sleeps on the
++ * condition variable, which wakes at once when the job finishes (only its timeout is coarse). */
++static int sj_wait(ShaderJob* j, double ms)
++{
++    const double end = cmp_now_ms() + ms;
++    if (ms <= 20.0) {
++        for (;;) {
++            if (sj_state(j) >= SJ_DONE) return 1;
++            if (cmp_now_ms() >= end) return 0;
++            YieldProcessor(); SwitchToThread();
++        }
++    }
++    AcquireSRWLockExclusive(&s_sj_lock);
++    for (;;) {
++        if (j->state >= SJ_DONE) { ReleaseSRWLockExclusive(&s_sj_lock); return 1; }
++        const double left = end - cmp_now_ms();
++        if (left <= 0.0) { ReleaseSRWLockExclusive(&s_sj_lock); return 0; }
++        SleepConditionVariableSRW(&s_sj_done, &s_sj_lock, (DWORD)left + 1u, 0);
++    }
++}
++/* Move a build that is still queued to the head of the queue: the draw pass is about to wait for it, and a FIFO would make it
++ * wait for every build queued ahead of it (35 at the P2 spawn) first. */
++static void sj_bump(ShaderJob* j)
++{
++    AcquireSRWLockExclusive(&s_sj_lock);
++    if (j->state == SJ_QUEUED && s_sj_head && s_sj_head != j) {
++        ShaderJob* prev = s_sj_head;
++        while (prev->next && prev->next != j) prev = prev->next;
++        if (prev->next == j) {
++            prev->next = j->next;
++            if (s_sj_tail == j) s_sj_tail = prev;
++            j->next = s_sj_head; s_sj_head = j;
++        }
++    }
++    ReleaseSRWLockExclusive(&s_sj_lock);
++}
++static void async_drop_entries(void);
++/* Idempotent. Queued builds are cancelled, running ones finish, every worker is joined. drop_entries (a shutdown path on the
++ * thread that owns the caches) also lets go of the jobs the cache entries still hold. */
++static void async_shutdown(int drop_entries)
++{
++    ShaderJob* cancelled = NULL;
++    HANDLE th[8]; int n;
++    AcquireSRWLockExclusive(&s_sj_lock);
++    InterlockedExchange(&s_sj_stop, 1);
++    while (s_sj_head) {
++        ShaderJob* j = s_sj_head;
++        s_sj_head = j->next; s_sj_queued--;
++        InterlockedExchange(&j->state, SJ_CANCELLED);
++        j->next = cancelled; cancelled = j;
++    }
++    s_sj_tail = NULL;
++    n = s_sj_nthreads; memcpy(th, s_sj_threads, sizeof th); s_sj_nthreads = 0;
++    ReleaseSRWLockExclusive(&s_sj_lock);
++    WakeAllConditionVariable(&s_sj_work); WakeAllConditionVariable(&s_sj_done);
++    while (cancelled) { ShaderJob* j = cancelled; cancelled = j->next; j->next = NULL; sj_release(j); }
++    if (n) {
++        const DWORD r = WaitForMultipleObjects((DWORD)n, th, TRUE, 10000);
++        if (r == WAIT_TIMEOUT || r == WAIT_FAILED)
++            fprintf(stderr, "[ASYNC] shutdown: a shader build worker did not finish within 10 s%c", 10);
++        else for (int i = 0; i < n; i++) CloseHandle(th[i]);
++    }
++    if (drop_entries) async_drop_entries();
++}
++static void sj_copy_err(ShaderJob* j, ID3DBlob* e)
++{
++    if (!e) return;
++    const char* t = (const char*)e->lpVtbl->GetBufferPointer(e);
++    const size_t n = e->lpVtbl->GetBufferSize(e), m = n < sizeof j->err - 1 ? n : sizeof j->err - 1;
++    if (t && m) memcpy(j->err, t, m);
++    j->err[m] = 0;
++    e->lpVtbl->Release(e);
++}
++static void sj_run_vs(ShaderJob* j)
++{
++    ID3DBlob* e = NULL;
++    const double t0 = cmp_now_ms();
++    j->hr = guest_compile(j->src, j->len, j->name, j->target, &j->blob, &e);   /* 0065 cache, 0072 level */
++    compile_note("vs", j->prog, t0);
++    sj_copy_err(j, e);
++    if (SUCCEEDED(j->hr) && !j->blob) j->hr = E_FAIL;
++    if (FAILED(j->hr)) j->fail = SJ_FAIL_COMPILE;
++}
++static void sj_run_fp(ShaderJob* j)
++{
++    ID3DBlob* e = NULL;
++    double t0 = cmp_now_ms();
++    j->hr = guest_compile(j->src, j->len, j->name, j->target, &j->blob, &e);
++    compile_note("fs", j->prog, t0);
++    sj_copy_err(j, e);
++    if (SUCCEEDED(j->hr) && !j->blob) j->hr = E_FAIL;
++    if (FAILED(j->hr)) { j->fail = SJ_FAIL_COMPILE; return; }
++    j->pd.PS.pShaderBytecode = j->blob->lpVtbl->GetBufferPointer(j->blob);
++    j->pd.PS.BytecodeLength  = j->blob->lpVtbl->GetBufferSize(j->blob);
++    t0 = cmp_now_ms();
++    j->hr = j->dev_ref->lpVtbl->CreateGraphicsPipelineState(j->dev_ref, &j->pd, &IID_ID3D12PipelineState, (void**)&j->pso);
++    compile_note("pipeline", j->prog, t0);
++    if (SUCCEEDED(j->hr) && !j->pso) j->hr = E_FAIL;
++    if (FAILED(j->hr)) j->fail = SJ_FAIL_PSO;
++}
++static ShaderJob* sj_new_vs(u32 hash, const char* src, size_t len)
++{
++    return sj_new('v', hash, src, len, "guest_vp2", "vs_5_0", sj_run_vs);
++}
++/* The one constructor of a fragment-program job (vp_get_fp_pso and the host test): everything the caller's pd points at is
++ * copied or referenced, so the caller's stack can go away before the worker runs. */
++static ShaderJob* sj_new_fp(u32 fp_addr, const char* src, size_t len, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd,
++                            ID3DBlob* vsb, ID3D12Device* dev)
++{
++    if (!pd || !vsb || !dev || pd->InputLayout.NumElements > 16) return NULL;
++    ShaderJob* j = sj_new('f', fp_addr, src, len, "guest_fp", "ps_5_0", sj_run_fp);
++    if (!j) return NULL;
++    j->pd = *pd;
++    if (pd->InputLayout.NumElements)
++        memcpy(j->il, pd->InputLayout.pInputElementDescs, pd->InputLayout.NumElements * sizeof j->il[0]);
++    j->pd.InputLayout.pInputElementDescs = j->il;
++    vsb->lpVtbl->AddRef(vsb); j->vs_ref = vsb;
++    j->pd.VS.pShaderBytecode = vsb->lpVtbl->GetBufferPointer(vsb);
++    j->pd.VS.BytecodeLength  = vsb->lpVtbl->GetBufferSize(vsb);
++    j->pd.PS.pShaderBytecode = NULL; j->pd.PS.BytecodeLength = 0;
++    memset(&j->pd.StreamOutput, 0, sizeof j->pd.StreamOutput);
++    memset(&j->pd.CachedPSO, 0, sizeof j->pd.CachedPSO);
++    if (pd->pRootSignature) { pd->pRootSignature->lpVtbl->AddRef(pd->pRootSignature); j->root_ref = pd->pRootSignature; }
++    j->pd.pRootSignature = j->root_ref;
++    dev->lpVtbl->AddRef(dev); j->dev_ref = dev;
++    return j;
++}
++static void async_note_settled(const ShaderJob* j)
++{
++    s_async_settled++;
++    if (j->t_done > 0.0 && j->t_submit > 0.0) s_async_latency_ms += j->t_done - j->t_submit;
++}
++/* A per-draw VS entry with a job: 0 = still building; 1 = settled (blob adopted; failed or cancelled: vs stays NULL and the
++ * fragment-program pipelines use the primary VS, as after a synchronous failure). */
++static int vp_vs_adopt(int i)
++{
++    VPVSEntry* v = &s_d3d.vp_vs[i];
++    ShaderJob* j = v->job;
++    if (!j) return 1;
++    const LONG st = sj_state(j);
++    if (st < SJ_DONE) { s_async_pending = j; return 0; }
++    v->job = NULL;
++    if (st == SJ_DONE) { v->vs = j->blob; j->blob = NULL; }
++    else if (st == SJ_FAILED) {
++        static int _e = 0;
++        if (PS3_LOG_FIRST(_e, 4)) printf("[VP] per-draw VS compile FAIL (hash=0x%08X, async): %s\n", v->hash, j->err[0] ? j->err : "?");
++    }
++    async_note_settled(j);
++    sj_release(j);
++    return 1;
++}
++/* Cache full: evict the oldest entry that is not building (slot 0 in synchronous mode, as before). Only if all 512 are building
++ * (not expected) does it wait for slot 0's build first. Returns the freed slot. */
++static int vp_vs_evict_one(void)
++{
++    int i = 0;
++    while (i < VP_VS_CACHE && s_d3d.vp_vs[i].job) i++;
++    if (i == VP_VS_CACHE) {
++        i = 0;
++        sj_wait(s_d3d.vp_vs[0].job, 60000.0);
++        if (!vp_vs_adopt(0)) { sj_release(s_d3d.vp_vs[0].job); s_d3d.vp_vs[0].job = NULL; }   /* 60 s: give up on it */
++    }
++    if (s_d3d.vp_vs[i].vs) s_d3d.vp_vs[i].vs->lpVtbl->Release(s_d3d.vp_vs[i].vs);
++    memmove(&s_d3d.vp_vs[i], &s_d3d.vp_vs[i + 1], sizeof(VPVSEntry) * (size_t)(VP_VS_CACHE - 1 - i));
++    return VP_VS_CACHE - 1;
++}
+ static void compile_vp(void)
+ {
+     extern int rsx_vp_decompile(const uint8_t*, u32, char*, u32);
+@@ -4078,26 +4440,28 @@ static int vp_get_vs(const rsx_state* st)
+         }
+     }
+     ID3DBlob* vb = NULL; ID3DBlob* e = NULL;
+-    const double cmp_t0 = cmp_now_ms();   /* 9203 */
+-    HRESULT hr = guest_compile(hlsl, strlen(hlsl), "guest_vp2", "vs_5_0", &vb, &e);   /* 0065: through the disk cache */
+-    compile_note("vs", hash, cmp_t0);
+-    if (e) e->lpVtbl->Release(e);
+-    if (FAILED(hr) || !vb) {
+-        static int _e=0; if (PS3_LOG_FIRST(_e, 4)) printf("[VP] per-draw VS compile FAIL (hash=0x%08X)\n", hash);
+-        return -1;
++    ShaderJob* vjob = NULL;   /* 0071: with D3D12_ASYNC_SHADERS a 0065 cache hit is used at once, anything else built by a worker */
++    if (async_on() && !guest_compile_cached(hlsl, strlen(hlsl), "vs_5_0", &vb)) vjob = sj_new_vs(hash, hlsl, strlen(hlsl));
++    if (!vb && !vjob) {
++        const double cmp_t0 = cmp_now_ms();   /* 9203 */
++        HRESULT hr = guest_compile(hlsl, strlen(hlsl), "guest_vp2", "vs_5_0", &vb, &e);   /* 0065: through the disk cache */
++        compile_note("vs", hash, cmp_t0);
++        if (e) e->lpVtbl->Release(e);
++        if (FAILED(hr) || !vb) {
++            static int _e=0; if (PS3_LOG_FIRST(_e, 4)) printf("[VP] per-draw VS compile FAIL (hash=0x%08X)\n", hash);
++            return -1;
++        }
+     }
+     int slot;
+     if (s_d3d.vp_vs_n < VP_VS_CACHE) slot = s_d3d.vp_vs_n++;
+-    else {  /* evict slot 0 */
+-        if (s_d3d.vp_vs[0].vs) s_d3d.vp_vs[0].vs->lpVtbl->Release(s_d3d.vp_vs[0].vs);
+-        memmove(&s_d3d.vp_vs[0], &s_d3d.vp_vs[1], sizeof(VPVSEntry)*(VP_VS_CACHE-1));
+-        slot = VP_VS_CACHE - 1;
+-    }
++    else slot = vp_vs_evict_one();   /* 0071: the oldest entry not building (slot 0 in synchronous mode, as before) */
+     s_d3d.vp_vs[slot].hash = hash;
+-    s_d3d.vp_vs[slot].vs   = vb;
++    s_d3d.vp_vs[slot].vs   = vb;     /* NULL while its job builds (0071) */
++    s_d3d.vp_vs[slot].job  = vjob;
+     s_d3d.vp_vs[slot].uses_c03 =
+         (strstr(hlsl, "vp_c[0]") || strstr(hlsl, "vp_c[1]") ||
+          strstr(hlsl, "vp_c[2]") || strstr(hlsl, "vp_c[3]")) ? 1 : 0;
++    if (vjob) sj_submit(vjob);       /* 0071: the entry holds its reference; falls through to the vp_ready block below */
+     { static int _n=0; if (PS3_LOG_FIRST(_n, 6)) printf("[VP] per-draw VS cached (hash=0x%08X, %d instrs, slot %d)\n", hash, ni, slot); }
+     /* Build the base VP pipeline here if it does not exist yet. render_frame's
+      * trigger reads s_d3d.current_rsx_state, which by frame end no longer has
+@@ -4444,10 +4808,12 @@ static int fp_dbg_first(u32 hash)
+ /* 0070: why vp_get_fp_pso returned NULL (the replay then draws with the fallback colour or atlas pixel shader: flat vertex
+  * colour, no textures). [FPFALLBACK] names each such draw with a guest program (first 16, then every 1000th); RSX_FP_FALLBACK=skip
+  * skips it instead of drawing it wrong. A draw with no guest program (fp 0) keeps the fallback (depth-only and plain passes). */
+-enum { FPNULL_NONE = 0, FPNULL_NO_FP, FPNULL_FP_OFF, FPNULL_NO_VS, FPNULL_UNRESOLVED, FPNULL_DECOMPILE, FPNULL_COMPILE, FPNULL_PSO };
++enum { FPNULL_NONE = 0, FPNULL_NO_FP, FPNULL_FP_OFF, FPNULL_NO_VS, FPNULL_UNRESOLVED, FPNULL_DECOMPILE, FPNULL_COMPILE, FPNULL_PSO,
++       FPNULL_PENDING /* 0071: still building on a worker; the replay skips the draw */ };
+ static int s_fp_null_reason;
+ static const char* const s_fp_null_names[] = { "none", "no fragment program", "FP_OFF set", "no vertex shader for the draw",
+-    "program address does not resolve", "decompile failed", "D3DCompile failed", "pipeline creation failed" };
++    "program address does not resolve", "decompile failed", "D3DCompile failed", "pipeline creation failed",
++    "program still building (D3D12_ASYNC_SHADERS)" };
+ static u32 s_fpfallback_n;
+ static int fp_fallback_skip(void)
+ {
+@@ -4459,11 +4825,130 @@ static void fp_fallback_note(u32 d, u32 fp, int reason, int skipped, int color)
+ {
+     ++s_fpfallback_n;
+     if (s_fpfallback_n > 16u && (s_fpfallback_n % 1000u) != 0) return;
+-    if (reason < 0 || reason > FPNULL_PSO) reason = FPNULL_NONE;
++    if (reason < 0 || reason > FPNULL_PENDING) reason = FPNULL_NONE;
+     fprintf(stderr, "[FPFALLBACK] #%u draw %u fp 0x%08X (%s): %s%c", s_fpfallback_n, d, fp, s_fp_null_names[reason],
+             skipped ? "skipped (RSX_FP_FALLBACK=skip)" : (color ? "drawn with the fallback colour PS (vertex colour, no texture)"
+                                                                 : "drawn with the fallback atlas PS (texture 0, alpha cut)"), 10);
+ }
++/* 0071: a fragment-program entry: adopt a finished build, or say why there is no pipeline (still building, or failed). In
++ * synchronous mode no entry has a job or a failure, so this is the cached pipeline, as before. */
++static ID3D12PipelineState* vp_fp_entry_pso(VPFPEntry* q)
++{
++    ShaderJob* j = q->job;
++    if (j) {
++        const LONG st = sj_state(j);
++        if (st < SJ_DONE) { s_fp_null_reason = FPNULL_PENDING; s_async_pending = j; return NULL; }
++        q->job = NULL;
++        if (st == SJ_DONE) {
++            q->pso = j->pso; j->pso = NULL; q->fail = 0;
++            { static int _ok = 0; if (PS3_LOG_FIRST(_ok, 32))
++                printf("[FP] guest FP pipeline ready (fp=0x%08X, async, %.1f ms after it was queued)\n", q->fp_addr, j->t_done - j->t_submit); }
++            rdoc_name((ID3D12Object*)q->pso, "pso fp 0x%08X ucode %08X vs %d", q->fp_addr, q->ucode_hash, q->vs_idx);
++        } else if (st == SJ_FAILED && j->fail == SJ_FAIL_COMPILE) {
++            q->fail = FPNULL_COMPILE;
++            static int _e2 = 0;
++            if (PS3_LOG_FIRST(_e2, 16)) printf("[FP] PS compile FAIL (fp=0x%08X, async): %s\n", q->fp_addr, j->err[0] ? j->err : "?");
++        } else if (st == SJ_FAILED) {
++            q->fail = FPNULL_PSO;
++            report_removed_device("CreateGraphicsPipelineState", j->hr);
++            static int _e3 = 0;
++            if (PS3_LOG_FIRST(_e3, 16)) printf("[FP] PSO FAIL (fp=0x%08X, 0x%08lX, async)\n", q->fp_addr, j->hr);
++        } else q->fail = FPNULL_PENDING;   /* cancelled at shutdown: never drawn */
++        async_note_settled(j);
++        sj_release(j);
++    }
++    if (!q->pso && q->fail) s_fp_null_reason = q->fail;
++    return q->pso;
++}
++/* Cache full: evict the oldest entry that is not building (entry 0 in synchronous mode, as before). */
++static void vp_fp_evict_one(void)
++{
++    int i = 0;
++    while (i < s_d3d.vp_fp_n && s_d3d.vp_fp[i].job) i++;
++    if (i == s_d3d.vp_fp_n) {
++        i = 0;
++        const int keep = s_fp_null_reason;
++        sj_wait(s_d3d.vp_fp[0].job, 60000.0);
++        (void)vp_fp_entry_pso(&s_d3d.vp_fp[0]);
++        if (s_d3d.vp_fp[0].job) { sj_release(s_d3d.vp_fp[0].job); s_d3d.vp_fp[0].job = NULL; }   /* 60 s: give up on it */
++        s_fp_null_reason = keep;
++    }
++    if (s_d3d.vp_fp[i].pso) s_d3d.vp_fp[i].pso->lpVtbl->Release(s_d3d.vp_fp[i].pso);
++    memmove(&s_d3d.vp_fp[i], &s_d3d.vp_fp[i + 1], sizeof(VPFPEntry) * (size_t)(VP_FP_CACHE - 1 - i));
++    s_d3d.vp_fp_n = VP_FP_CACHE - 1;
++}
++static void async_drop_entries(void)
++{
++    for (int i = 0; i < s_d3d.vp_vs_n && i < VP_VS_CACHE; i++)
++        if (s_d3d.vp_vs[i].job) { sj_release(s_d3d.vp_vs[i].job); s_d3d.vp_vs[i].job = NULL; }
++    for (int i = 0; i < s_d3d.vp_fp_n && i < VP_FP_CACHE; i++)
++        if (s_d3d.vp_fp[i].job) { sj_release(s_d3d.vp_fp[i].job); s_d3d.vp_fp[i].job = NULL; s_d3d.vp_fp[i].fail = FPNULL_PENDING; }
++    s_async_pending = NULL;
++}
++/* Does this draw write a main-memory target that is written back to the guest (rt_wb_plan)? Such a draw is never skipped. */
++static int dr_writes_back(const D3D12DrawRecord* dr)
++{
++    if (dr->no_color) return 0;
++    for (int k = 0; k < 4; k++) {
++        const u32 off = k == 0 ? dr->rt_off : dr->rt_mrt[k - 1];
++        if (off && dr->rt_main[k] && rt_wb_plan(dr, k, NULL)) return 1;
++    }
++    return 0;
++}
++/* May this draw be skipped while its program builds? Not if it writes a written-back target; with D3D12_ASYNC_SKIP=screen, only a
++ * draw to the display may. */
++static int dr_must_wait(const D3D12DrawRecord* dr)
++{
++    if (dr_writes_back(dr)) return 1;
++    return async_skip_screen_only() && (dr->rt_off || dr->no_color);
++}
++/* The draw pass's wait for s_async_pending: inside the window (D3D12_ASYNC_WAIT_MS per 16 ms of wall clock), or as long as the
++ * build takes (up to 10 s) when `must`. 1 = it finished. */
++static int async_wait_pending(int must)
++{
++    ShaderJob* j = s_async_pending;
++    if (!j) return 0;
++    const double now = cmp_now_ms();
++    if (now - s_async_win_t0 >= 16.0) { s_async_win_t0 = now; s_async_win_left = async_wait_ms(); }
++    const double allow = must ? 10000.0 : s_async_win_left;
++    if (allow <= 0.0) return 0;
++    sj_bump(j);                       /* to the head of the queue first */
++    const int ok = sj_wait(j, allow);
++    const double spent = cmp_now_ms() - now;
++    s_async_win_left = s_async_win_left > spent ? s_async_win_left - spent : 0.0;
++    s_async_wait_batch_ms += spent; s_async_waits_batch++;
++    return ok;
++}
++static void async_skip_note(u32 d, const D3D12DrawRecord* dr)
++{
++    s_async_skip_batch++; s_async_skip_total++;
++    if (dr->no_color) s_async_skip_depth++; else if (dr->rt_off) s_async_skip_off++; else s_async_skip_screen++;
++    for (int i = 0; i < s_async_fp_n; i++) if (s_async_fp_seen[i] == dr->fp_addr) return;   /* one line per program */
++    if (s_async_fp_n >= 256 || s_async_lines >= 400u) return;
++    s_async_fp_seen[s_async_fp_n++] = dr->fp_addr;
++    s_async_lines++;
++    const ShaderJob* j = s_async_pending;
++    fprintf(stderr, "[ASYNC] frame %llu draw %u fp 0x%08X rt 0x%08X: skipped, its %s program is still building (queued %.1f ms ago)%c",
++            (unsigned long long)s_d3d.frame_count, d, dr->fp_addr, dr->rt_off, j && j->kind == 'v' ? "vertex" : "fragment",
++            j && j->t_submit > 0.0 ? cmp_now_ms() - j->t_submit : 0.0, 10);
++}
++/* Start of each render_frame: what the batch before skipped or waited for. */
++static void async_frame_report(void)
++{
++    if (s_async_skip_batch && s_async_lines < 400u) {
++        s_async_lines++;
++        AcquireSRWLockExclusive(&s_sj_lock);
++        const u32 q = s_sj_queued, r = s_sj_running;
++        ReleaseSRWLockExclusive(&s_sj_lock);
++        fprintf(stderr, "[ASYNC] frame %llu: %u draws skipped (still building: %u to the display, %u to offscreen colour targets, %u "
++                        "depth-only), %u waits %.1f ms; queued %u, building %u; %u builds landed so far (%.1f ms mean from queue to done)%c",
++                (unsigned long long)s_d3d.frame_count, s_async_skip_batch, s_async_skip_screen, s_async_skip_off, s_async_skip_depth,
++                s_async_waits_batch, s_async_wait_batch_ms, q, r, s_async_settled,
++                s_async_settled ? s_async_latency_ms / s_async_settled : 0.0, 10);
++    }
++    s_async_skip_batch = 0; s_async_skip_screen = 0; s_async_skip_off = 0; s_async_skip_depth = 0;
++    s_async_waits_batch = 0; s_async_wait_batch_ms = 0.0;
++}
+ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
+                                           DXGI_FORMAT rtfmt, u32 ctrl, u32 cmask, u32 cull,
+                                           u32 cube_mask, u32 vol_mask, u32 unnorm_mask, const u32 unnorm_dim[16][3], u64 zs,
+@@ -4487,11 +4972,15 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+     extern uint8_t* vm_base;
+     extern u32 cellGcmResolveOffset(u32);
+     s_fp_null_reason = FPNULL_NONE;   /* 0070 */
++    s_async_pending = NULL;           /* 0071 */
+     if (!fp_addr || !vm_base) { s_fp_null_reason = FPNULL_NO_FP; return NULL; }
+     { static int _off=-1; if(_off<0)_off=getenv("FP_OFF")?1:0; if(_off) { s_fp_null_reason = FPNULL_FP_OFF; return NULL; } }
+     /* Resolve the VS: the draw's cached per-VP blob, else the primary. */
+     ID3DBlob* vsb = NULL; u32 vs_hash = 0;
+     if (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) {
++        if (s_d3d.vp_vs[vs_idx].job && !vp_vs_adopt(vs_idx)) {   /* 0071: its vertex program is still building */
++            s_fp_null_reason = FPNULL_PENDING; return NULL;
++        }
+         vsb = s_d3d.vp_vs[vs_idx].vs; vs_hash = s_d3d.vp_vs[vs_idx].hash;
+     }
+     if (!vsb) { vsb = s_d3d.vp_vs_blob; vs_idx = -1; }
+@@ -4568,7 +5057,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+             s_d3d.vp_fp[i].unnorm_mask == unnorm_mask &&
+             s_d3d.vp_fp[i].shadow_mask == shadow_mask && (!shadow_mask || memcmp(s_d3d.vp_fp[i].shadow_key, sk, sizeof sk) == 0) &&
+             (!unnorm_mask || memcmp(s_d3d.vp_fp[i].unnorm_dim, unnorm_dim, sizeof(s_d3d.vp_fp[i].unnorm_dim)) == 0))
+-            return s_d3d.vp_fp[i].pso;
++            return vp_fp_entry_pso(&s_d3d.vp_fp[i]);   /* 0071: adopts a finished build; NULL + reason while building or failed */
+     s_perf_pso_miss++;      /* falls through to a full decompile + D3DCompile */
+     /* PSOMISSDBG=1: on a miss, name the key field that differs from an existing
+      * entry for the same program. "the cache misses" is not actionable; "it
+@@ -4825,9 +5314,10 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+     }
+     ID3DBlob* pb = NULL; ID3DBlob* e = NULL;
+     double cmp_t0 = cmp_now_ms();   /* 9203 */
+-    HRESULT hr = guest_compile(hlsl, strlen(hlsl), "guest_fp", "ps_5_0", &pb, &e);   /* 0065: through the disk cache */
+-    compile_note("fs", fp_addr, cmp_t0);
+-    if (FAILED(hr) || !pb) {
++    const int fp_async = async_on();   /* 0071: the pixel shader and the pipeline are built by a worker */
++    HRESULT hr = fp_async ? S_OK : guest_compile(hlsl, strlen(hlsl), "guest_fp", "ps_5_0", &pb, &e);   /* 0065: through the disk cache */
++    if (!fp_async) compile_note("fs", fp_addr, cmp_t0);
++    if (!fp_async && (FAILED(hr) || !pb)) {
+         static int _e2=0; if (PS3_LOG_FIRST(_e2, 16))
+             printf("[FP] PS compile FAIL (fp=0x%08X): %s\n", fp_addr,
+                    e ? (const char*)e->lpVtbl->GetBufferPointer(e) : "?");
+@@ -4849,8 +5339,8 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+     pd.pRootSignature = s_d3d.vp_root_sig;
+     pd.VS.pShaderBytecode = vsb->lpVtbl->GetBufferPointer(vsb);
+     pd.VS.BytecodeLength  = vsb->lpVtbl->GetBufferSize(vsb);
+-    pd.PS.pShaderBytecode = pb->lpVtbl->GetBufferPointer(pb);
+-    pd.PS.BytecodeLength  = pb->lpVtbl->GetBufferSize(pb);
++    pd.PS.pShaderBytecode = pb ? pb->lpVtbl->GetBufferPointer(pb) : NULL;   /* 0071: set by the worker in async mode */
++    pd.PS.BytecodeLength  = pb ? pb->lpVtbl->GetBufferSize(pb) : 0;
+     pd.InputLayout.pInputElementDescs = il; pd.InputLayout.NumElements = 16;
+     /* Guest face culling. CULL_OFF=1 forces double-sided, the old
+      * unconditional behaviour -- geometry that vanishes under culling is a
+@@ -4928,27 +5418,25 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+                   pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO; } }
+     pd.SampleDesc.Count = 1;
+ 
++    ShaderJob* fjob = fp_async ? sj_new_fp(fp_addr, hlsl, strlen(hlsl), &pd, vsb, s_d3d.device) : NULL;   /* 0071 */
++    if (fp_async && !fjob) { s_fp_null_reason = FPNULL_COMPILE; return NULL; }   /* no memory (or no device): nothing built */
+     ID3D12PipelineState* pso = NULL;
+     cmp_t0 = cmp_now_ms();   /* 9203 */
+-    hr = s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
++    hr = fjob ? S_OK : s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
+         s_d3d.device, &pd, &IID_ID3D12PipelineState, (void**)&pso);
+-    compile_note("pipeline", fp_addr, cmp_t0);
+-    pb->lpVtbl->Release(pb);
++    if (!fjob) compile_note("pipeline", fp_addr, cmp_t0);
++    if (pb) pb->lpVtbl->Release(pb);
+     if (FAILED(hr)) {
+         report_removed_device("CreateGraphicsPipelineState", hr);
+         static int _e3=0; if (PS3_LOG_FIRST(_e3, 16)) printf("[FP] PSO FAIL (fp=0x%08X, 0x%08lX)\n", fp_addr, hr);
+         s_fp_null_reason = FPNULL_PSO;   /* 0070 */
+         return NULL;
+     }
+-    { static int _ok=0; if (PS3_LOG_FIRST(_ok, 32)) printf("[FP] guest FP pipeline ready (fp=0x%08X)\n", fp_addr); }
+-    rdoc_name((ID3D12Object*)pso, "pso fp 0x%08X ucode %08X vs %d", fp_addr, uhash, vs_idx);
++    if (!fjob) { static int _ok=0; if (PS3_LOG_FIRST(_ok, 32)) printf("[FP] guest FP pipeline ready (fp=0x%08X)\n", fp_addr); }
++    if (pso) rdoc_name((ID3D12Object*)pso, "pso fp 0x%08X ucode %08X vs %d", fp_addr, uhash, vs_idx);
+ 
+     /* insert (evict oldest when full) */
+-    if (s_d3d.vp_fp_n >= VP_FP_CACHE) {
+-        if (s_d3d.vp_fp[0].pso) s_d3d.vp_fp[0].pso->lpVtbl->Release(s_d3d.vp_fp[0].pso);
+-        memmove(&s_d3d.vp_fp[0], &s_d3d.vp_fp[1], sizeof(VPFPEntry) * (VP_FP_CACHE - 1));
+-        s_d3d.vp_fp_n = VP_FP_CACHE - 1;
+-    }
++    if (s_d3d.vp_fp_n >= VP_FP_CACHE) vp_fp_evict_one();   /* 0071: the oldest entry not building (entry 0 synchronously, as before) */
+     s_d3d.vp_fp[s_d3d.vp_fp_n].fp_addr = fp_addr;
+     s_d3d.vp_fp[s_d3d.vp_fp_n].vs_idx  = vs_idx;
+     s_d3d.vp_fp[s_d3d.vp_fp_n].vs_hash = vs_hash;
+@@ -4972,8 +5460,11 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+     else
+         memset(s_d3d.vp_fp[s_d3d.vp_fp_n].unnorm_dim, 0, sizeof(s_d3d.vp_fp[s_d3d.vp_fp_n].unnorm_dim));
+     s_d3d.vp_fp[s_d3d.vp_fp_n].zs      = zs;
++    s_d3d.vp_fp[s_d3d.vp_fp_n].job     = fjob;   /* 0071 */
++    s_d3d.vp_fp[s_d3d.vp_fp_n].fail    = 0;
+     s_d3d.vp_fp[s_d3d.vp_fp_n].pso     = pso;
+     s_d3d.vp_fp_n++;
++    if (fjob) { sj_submit(fjob); s_fp_null_reason = FPNULL_PENDING; s_async_pending = fjob; }   /* 0071 */
+     return pso;
+ }
+ 
+@@ -7160,6 +7651,7 @@ static void render_frame_body(void)
+ {
+     vb_full_frame_report();   /* 0066: the batch about to be replayed: full vertex buffer? peak use */
+     ds_peak_batch_begin();    /* 0069: depth-pool demand of the batch before, a new count for this one */
++    async_frame_report();     /* 0071: [ASYNC] what the batch before skipped or waited for */
+     double _rf0 = perf_on() ? perf_now() : 0.0;
+     u32 fi = s_d3d.frame_index;
+ 
+@@ -8131,6 +8623,16 @@ static void render_frame_body(void)
+                                                 dr->fp_ctrl, dr->cmask, dr->cull,
+                                                 dr_cube_mask(dr), dr_vol_mask(dr),
+                                                 unnorm_mask, unnorm_dim, dr->zs_key, _acmp, _aref, shd, shm) : NULL;
++                /* 0071: the draw's program is still building on a worker. Wait inside the window (D3D12_ASYNC_WAIT_MS per 16 ms),
++                 * as long as it takes for a draw into a written-back main-memory target (never skipped), else skip the draw this
++                 * frame rather than draw it flat with the fallback shader. Up to three rounds: the VS, then the FP job it lets start. */
++                for (int _w = 0; _w < 3 && !dpso && dr->fp_addr && s_fp_null_reason == FPNULL_PENDING; _w++) {
++                    if (!async_wait_pending(dr_must_wait(dr))) break;
++                    dpso = vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key, dr_num_rts(dr), bound_format,
++                                         dr->fp_ctrl, dr->cmask, dr->cull, dr_cube_mask(dr), dr_vol_mask(dr),
++                                         unnorm_mask, unnorm_dim, dr->zs_key, _acmp, _aref, shd, shm);
++                }
++                if (!dpso && dr->fp_addr && s_fp_null_reason == FPNULL_PENDING) { async_skip_note(d, dr); continue; }
+                 if (dpso) s_d3d12_stats.vp_guest_fp++;
+                 else s_d3d12_stats.vp_fallback_ps++;   /* no guest FP, or its PSO failed */
+                 const int fallback_color = !(s_d3d.tex_ready && s_d3d.pipeline_state_vp)
+@@ -8367,6 +8869,10 @@ static void render_frame_body(void)
+         s_t_prev = now;
+         if (++s_n % 20 == 0) {
+             double fr = s_perf_frame > 0 ? s_perf_frame : 1;
++            u32 _cmp_n, _shc_h; double _cmp_ms;   /* 0071: the build workers add to these */
++            AcquireSRWLockExclusive(&s_cmp_lock); _cmp_n = s_perf_cmp_n; _cmp_ms = s_perf_cmp_ms; s_perf_cmp_n = 0; s_perf_cmp_ms = 0.0;
++            ReleaseSRWLockExclusive(&s_cmp_lock);
++            AcquireSRWLockExclusive(&s_shc_lock); _shc_h = s_perf_shc_hits; s_perf_shc_hits = 0; ReleaseSRWLockExclusive(&s_shc_lock);
+             fprintf(stderr, "[PERF] %.2f fps | tex %.2fs (%.0f%%, %d calls) | vtx %.2fs"
+                             " (%.0f%%, %.0fk verts) | render_frame %.2fs (%.0f%%)"
+                             " | prepass %.2fs (%.0f%%) [srv %.2fs %.0f%% | pso %.2fs %.0f%% %d calls %d MISS %dKB hashed] | guest %.2fs (%.0f%%) | rt-create %u | compile %u x %.0f ms | shader cache %u hits%c",
+@@ -8379,11 +8885,11 @@ static void render_frame_body(void)
+                     s_perf_srv, 100.0 * s_perf_srv / fr,
+                     s_perf_pso, 100.0 * s_perf_pso / fr,
+                     s_perf_pso_calls, s_perf_pso_miss, s_perf_pso_hashbytes / 1024,
+-                    fr - s_perf_rf, 100.0 * (fr - s_perf_rf) / fr, s_perf_rt_creates, s_perf_cmp_n, s_perf_cmp_ms, s_perf_shc_hits, 10);
++                    fr - s_perf_rf, 100.0 * (fr - s_perf_rf) / fr, s_perf_rt_creates, _cmp_n, _cmp_ms, _shc_h, 10);
+             s_perf_frame = 0.0; s_perf_tex = 0.0; s_perf_vtx = 0.0; s_perf_rf = 0.0;
+             s_perf_gpu = 0.0; s_perf_pre = 0.0; s_perf_srv = 0.0; s_perf_pso = 0.0;
+             s_perf_pso_calls = 0; s_perf_pso_miss = 0; s_perf_pso_hashbytes = 0;
+-            s_perf_ntex = 0; s_perf_texbytes = 0; s_perf_nverts = 0; s_perf_rt_creates = 0; s_perf_cmp_n = 0; s_perf_cmp_ms = 0.0; s_perf_shc_hits = 0;
++            s_perf_ntex = 0; s_perf_texbytes = 0; s_perf_nverts = 0; s_perf_rt_creates = 0;
+         }
+     }
+     { static int dt = -1;
+@@ -8732,6 +9238,7 @@ static void d3d12_shutdown(void* ud)
+ {
+     (void)ud;
+     if (present_counts_enabled()) present_counts_report("shutdown");
++    async_shutdown(1);   /* 0071: workers joined before the cache closes */
+     shc_close();   /* 0065 */
+     printf("[D3D12] Backend shutdown\n");
+ }
+@@ -10870,6 +11377,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
+ void rsx_d3d12_backend_shutdown(void)
+ {
+     if (!s_d3d.initialized) return;
++    async_shutdown(1);   /* 0071: workers joined (their jobs hold the device) before anything is released */
+ 
+     wait_for_gpu();
+     release_retired_d3d_resources();
+diff --git a/libs/video/tests/test_d3d12_async_pso.c b/libs/video/tests/test_d3d12_async_pso.c
+new file mode 100644
+index 0000000..df62f00
+--- /dev/null
++++ b/libs/video/tests/test_d3d12_async_pso.c
+@@ -0,0 +1,305 @@
++/* 0071: guest shader and pipeline builds on worker threads in the default D3D12 backend, on a WARP device (real decompilers, real
++ * D3DCompile, real CreateGraphicsPipelineState; WARP only: the NVIDIA driver is unproven until a game run).
++ *   "async"    (D3D12_ASYNC_SHADERS=2): vp_get_vs on a model vertex program queues a build (entry with a job, no blob yet);
++ *              vp_get_fp_pso on a model fragment program returns NULL with reason "still building" first, then, after waiting
++ *              for what it names (at most three rounds: the VS, then the FP job), a pipeline; the next call is a cache hit with
++ *              the same pipeline; the VS entry has adopted its blob; shutdown frees every job.
++ *   "sync"     (unset; the in-tree contrast): the same sequence never says "still building": the blob and the pipeline exist
++ *              on the first call, as before 0071.
++ *   "scribble" (2 workers): sj_new_fp, the one constructor vp_get_fp_pso uses, copies what the caller's description points
++ *              at: the caller's description and input layout are overwritten and its VS reference dropped before the worker
++ *              runs, and the worker still builds a pipeline.
++ *   "same"     (4 workers): 24 builds of one vertex program running together give byte-identical DXBC to a serial D3DCompile
++ *              (prints how far they overlapped: whether D3DCompile ran in parallel or serialised).
++ *   "cache1" / "cache2" (D3D12_SHADER_CACHE, 2 workers): 8 programs built by workers are 8 records in the 0065 file; the next
++ *              process finds all 8 with guest_compile_cached and compiles nothing.
++ *   "fail"     (2 workers): a fragment-program job whose pixel shader does not compile, one whose pipeline the device refuses
++ *              (the PS reads an input the VS does not write) and a vertex-program job that does not compile: adopted, the FP
++ *              entries keep NULL with reason "D3DCompile failed" / "pipeline creation failed" and no job, and say so again on
++ *              the next lookup without a new build; the VS entry settles with no blob (the primary VS then serves, as before).
++ * On a tree without 0071 every mode but "sync" fails at the marker check ("sync" passes: the old behaviour).
++ * Not covered: the replay's wait-or-skip of a draw in render_frame (device, full frame). python3 tools/test_d3d12_async_pso.py */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_d3d12_backend.c"
++#include "../rsx_test_programs.h"
++
++u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
++static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); return 0; }
++unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
++u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
++int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
++void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
++u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory write"); }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 0; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
++                            else fprintf(stderr, "ok   %s\n", name); } while (0)
++
++static ID3D12Device* warp_device(void)
++{
++    IDXGIFactory4* fac = NULL; IDXGIAdapter* warp = NULL; ID3D12Device* dev = NULL;
++    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&fac)) || FAILED(fac->lpVtbl->EnumWarpAdapter(fac, &IID_IDXGIAdapter, (void**)&warp)) ||
++        FAILED(D3D12CreateDevice((IUnknown*)warp, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void**)&dev))) {
++        fprintf(stderr, "FAIL fixture: no WARP device\n"); exit(1);
++    }
++    warp->lpVtbl->Release(warp); fac->lpVtbl->Release(fac);
++    return dev;
++}
++/* the guest-program root signature, laid out as init_d3d12 builds s_d3d.vp_root_sig (b0 VS, t0-t15 table, b1 PS, s0-s15) */
++static ID3D12RootSignature* vp_root_signature(ID3D12Device* dev)
++{
++    D3D12_DESCRIPTOR_RANGE srv_range = {0};
++    srv_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; srv_range.NumDescriptors = 16;
++    srv_range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
++    D3D12_ROOT_PARAMETER rp[19] = {0};
++    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; rp[0].Descriptor.ShaderRegister = 0; rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
++    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; rp[1].DescriptorTable.NumDescriptorRanges = 1;
++    rp[1].DescriptorTable.pDescriptorRanges = &srv_range; rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++    rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; rp[2].Descriptor.ShaderRegister = 1; rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++    D3D12_DESCRIPTOR_RANGE samp_range[16] = {0};
++    for (int s = 0; s < 16; s++) {
++        samp_range[s].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER; samp_range[s].NumDescriptors = 1; samp_range[s].BaseShaderRegister = (UINT)s;
++        rp[3 + s].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; rp[3 + s].DescriptorTable.NumDescriptorRanges = 1;
++        rp[3 + s].DescriptorTable.pDescriptorRanges = &samp_range[s]; rp[3 + s].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++    }
++    D3D12_ROOT_SIGNATURE_DESC rd = {0};
++    rd.NumParameters = 19; rd.pParameters = rp; rd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
++    ID3DBlob* sig = NULL; ID3DBlob* err = NULL; ID3D12RootSignature* rs = NULL;
++    if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) ||
++        FAILED(dev->lpVtbl->CreateRootSignature(dev, 0, sig->lpVtbl->GetBufferPointer(sig), sig->lpVtbl->GetBufferSize(sig),
++                                                &IID_ID3D12RootSignature, (void**)&rs))) {
++        fprintf(stderr, "FAIL fixture: root signature\n"); exit(1);
++    }
++    sig->lpVtbl->Release(sig);
++    return rs;
++}
++static ID3D12PipelineState* get_fp(int slot)
++{
++    static const u32 ud[16][3];
++    return vp_get_fp_pso(slot, 0x1001u, 0u, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 0u, 0xFu, 0u, 0u, 0u, 0u, ud, 0ull, 7u, 0.0f, NULL, 0u);
++}
++
++#ifdef RSX_ASYNC_0071
++static const char* VS_SRC =
++    "struct O { float4 p : SV_Position; float4 c : COLOR0; };\n"
++    "O main(float4 a : ATTR0) { O o; o.p = a; o.c = a.yzwx; return o; }\n";
++static const char* PS_SRC = "float4 main(float4 p : SV_Position, float4 c : COLOR0) : SV_Target { return c; }\n";
++static ID3DBlob* compile(const char* src, const char* target)
++{
++    ID3DBlob* b = NULL; ID3DBlob* e = NULL;
++    if (FAILED(D3DCompile(src, strlen(src), "t", NULL, NULL, "main", target, 0, 0, &b, &e))) {
++        fprintf(stderr, "FAIL fixture: %s\n", e ? (const char*)e->lpVtbl->GetBufferPointer(e) : "compile"); exit(1);
++    }
++    if (e) e->lpVtbl->Release(e);
++    return b;
++}
++/* builds a description on this stack frame, makes the job, then wrecks the frame's copies and drops its VS reference */
++static ShaderJob* make_scribbled_job(ID3D12Device* dev, ID3D12RootSignature* rs)
++{
++    ID3DBlob* vsb = compile(VS_SRC, "vs_5_0");
++    D3D12_INPUT_ELEMENT_DESC il[16];
++    for (int i = 0; i < 16; i++) {
++        il[i].SemanticName = "ATTR"; il[i].SemanticIndex = (UINT)i; il[i].Format = DXGI_FORMAT_R32G32B32A32_FLOAT; il[i].InputSlot = 0;
++        il[i].AlignedByteOffset = (UINT)(i * 16); il[i].InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA; il[i].InstanceDataStepRate = 0;
++    }
++    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
++    pd.pRootSignature = rs;
++    pd.InputLayout.pInputElementDescs = il; pd.InputLayout.NumElements = 16;
++    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE; pd.RasterizerState.DepthClipEnable = TRUE;
++    pd.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE; pd.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_ZERO;
++    pd.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD; pd.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
++    pd.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO; pd.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
++    pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
++    pd.SampleMask = UINT_MAX; pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++    pd.NumRenderTargets = 1; pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM; pd.SampleDesc.Count = 1;
++    ShaderJob* j = sj_new_fp(0x77u, PS_SRC, strlen(PS_SRC), &pd, vsb, dev);
++    memset(&pd, 0xCD, sizeof pd); memset(il, 0xCD, sizeof il);
++    vsb->lpVtbl->Release(vsb);
++    return j;
++}
++static const char* HEAVY_VS =
++    "cbuffer C : register(b0) { float4 k[64]; };\n"
++    "float4 main(float4 a : ATTR0) : SV_Position {\n"
++    "  float4 r = a;\n"
++    "  [unroll] for (int i = 0; i < 64; i++) { r = r * k[i] + sin(r.yzwx * k[(i * 7) & 63]); r.x += dot(r, k[(i * 3) & 63]); }\n"
++    "  return r; }\n";
++#endif
++
++int main(int argc, char** argv)
++{
++    const char* mode = argc > 1 ? argv[1] : "async";
++    _putenv("RSX_COMPILE_LOG_MS=-1");
++    if (!strcmp(mode, "async") || !strcmp(mode, "scribble") || !strcmp(mode, "fail") || !strcmp(mode, "cache1") || !strcmp(mode, "cache2")) _putenv("D3D12_ASYNC_SHADERS=2");
++    if (!strcmp(mode, "same")) _putenv("D3D12_ASYNC_SHADERS=4");
++    if (!strcmp(mode, "cache1") || !strcmp(mode, "cache2")) _putenv("D3D12_SHADER_CACHE=async_cache.bin");
++    if (!strcmp(mode, "cache1")) remove("async_cache.bin");
++    vm_base = (u8*)calloc(1, 0x10000);
++    ID3D12Device* dev = warp_device();
++    ID3D12RootSignature* rs = vp_root_signature(dev);
++    s_d3d.device = dev; s_d3d.vp_root_sig = rs;
++    s_d3d.vp_ready = 1;                       /* the base VP pipeline is not under test (vp_get_vs would build it) */
++    s_d3d.width = 1280; s_d3d.height = 720;
++
++    if (!strcmp(mode, "async") || !strcmp(mode, "sync")) {
++        static rsx_state st;
++        memset(&st, 0, sizeof st);
++        rsx_state_init(&st);
++        rsx_test_vp_mov_out(st.vp_ucode + 0, 0, RSX_TEST_VP_SWZ_IDENT, 0, 0);   /* MOV o0, v0 ; MOV o1, v3 (END) */
++        rsx_test_vp_mov_out(st.vp_ucode + 16, 3, RSX_TEST_VP_SWZ_IDENT, 1, 1);
++        st.vp_ucode_bytes = 32;
++        rsx_test_fp_mov_r0_col0(vm_base + 0x1000, RSX_TEST_FP_SWZ_IDENT);       /* MOV r0, COL0 (END) */
++        const int slot = vp_get_vs(&st);
++        CHECK(slot >= 0, "vp_get_vs: a cache entry for the model vertex program");
++        if (slot < 0) { fprintf(stderr, "FAIL (%d/%d)\n", checks - failures, checks); return 1; }
++        ID3D12PipelineState* p = get_fp(slot);
++        const int first_reason = s_fp_null_reason;
++        int pending_rounds = 0, saw_pending = (first_reason != FPNULL_NONE && !p);
++        if (!strcmp(mode, "sync")) {
++#ifdef RSX_ASYNC_0071
++            CHECK(s_d3d.vp_vs[slot].vs && !s_d3d.vp_vs[slot].job, "unset: the VS entry has its blob at once, no job");
++#else
++            CHECK(s_d3d.vp_vs[slot].vs != NULL, "unset: the VS entry has its blob at once");
++#endif
++            CHECK(p != NULL && first_reason == FPNULL_NONE, "unset: the first vp_get_fp_pso call returns the pipeline (never 'still building')");
++        } else {
++#ifdef RSX_ASYNC_0071
++            CHECK(!p && first_reason == FPNULL_PENDING && s_async_pending, "first call: NULL, reason 'still building', and the build to wait for");
++            while (!p && s_fp_null_reason == FPNULL_PENDING && pending_rounds < 5) {
++                pending_rounds++;
++                if (!sj_wait(s_async_pending, 10000.0)) break;
++                p = get_fp(slot);
++            }
++            fprintf(stderr, "     %d wait rounds\n", pending_rounds);
++            CHECK(p != NULL && pending_rounds <= 3, "after waiting for what it names (at most 3 rounds): a pipeline built on a worker");
++            CHECK(s_d3d.vp_vs[slot].vs && !s_d3d.vp_vs[slot].job, "the VS entry adopted its blob");
++            ID3D12PipelineState* again = get_fp(slot);
++            CHECK(again == p && s_fp_null_reason == FPNULL_NONE, "the next call is a cache hit: the same pipeline");
++            (void)saw_pending;
++#else
++            CHECK(0, "0071 present (D3D12_ASYNC_SHADERS)");
++#endif
++        }
++#ifdef RSX_ASYNC_0071
++        async_shutdown(1);
++        CHECK(s_sj_allocs == s_sj_frees, "every job object freed");
++#endif
++    }
++#ifdef RSX_ASYNC_0071
++    else if (!strcmp(mode, "fail")) {
++        CHECK(async_on(), "two workers");
++        ID3DBlob* vsb = compile(VS_SRC, "vs_5_0");
++        ShaderJob* good = make_scribbled_job(dev, rs);   /* only for its description */
++        static const char* BAD_PS = "float4 main(float4 p : SV_Position) : SV_Target { return undefined_thing; }\n";
++        static const char* UNLINKED_PS = "float4 main(float4 p : SV_Position, float4 t : TEXCOORD5) : SV_Target { return t; }\n";
++        ShaderJob* jc = sj_new_fp(0x91u, BAD_PS, strlen(BAD_PS), &good->pd, vsb, dev);
++        ShaderJob* jp = sj_new_fp(0x92u, UNLINKED_PS, strlen(UNLINKED_PS), &good->pd, vsb, dev);
++        static const char* BAD_VS = "float4 main(float4 a : ATTR0) : SV_Position { return a * nope; }\n";
++        ShaderJob* jv = sj_new_vs(0x93u, BAD_VS, strlen(BAD_VS));
++        sj_submit(jc); sj_submit(jp); sj_submit(jv);
++        CHECK(sj_wait(jc, 20000.0) && sj_wait(jp, 20000.0) && sj_wait(jv, 20000.0), "the three builds finish");
++        CHECK(sj_state(jc) == SJ_FAILED && jc->fail == SJ_FAIL_COMPILE && jc->err[0], "bad pixel shader: FAILED at the compile, with the compiler's text");
++        CHECK(sj_state(jp) == SJ_FAILED && jp->fail == SJ_FAIL_PSO, "unlinked pixel shader: FAILED at the pipeline");
++        static VPFPEntry qc, qp;
++        memset(&qc, 0, sizeof qc); memset(&qp, 0, sizeof qp);
++        qc.fp_addr = 0x91u; qc.job = jc; qp.fp_addr = 0x92u; qp.job = jp;
++        const long before = s_sj_allocs;
++        ID3D12PipelineState* pc = vp_fp_entry_pso(&qc); const int rc = s_fp_null_reason;
++        ID3D12PipelineState* pp = vp_fp_entry_pso(&qp); const int rp = s_fp_null_reason;
++        CHECK(!pc && rc == FPNULL_COMPILE && qc.fail == FPNULL_COMPILE && !qc.job, "adopted: NULL, reason 'D3DCompile failed', no job");
++        CHECK(!pp && rp == FPNULL_PSO && qp.fail == FPNULL_PSO && !qp.job, "adopted: NULL, reason 'pipeline creation failed', no job");
++        s_fp_null_reason = FPNULL_NONE;
++        pc = vp_fp_entry_pso(&qc);
++        CHECK(!pc && s_fp_null_reason == FPNULL_COMPILE && !qc.job && s_sj_allocs == before, "the next lookup says so again without a new build");
++        memset(s_d3d.vp_vs, 0, sizeof(VPVSEntry));
++        s_d3d.vp_vs[0].hash = 0x93u; s_d3d.vp_vs[0].job = jv; s_d3d.vp_vs_n = 1;
++        CHECK(vp_vs_adopt(0) == 1 && !s_d3d.vp_vs[0].vs && !s_d3d.vp_vs[0].job, "failed VS: the entry settles with no blob and no job");
++        s_d3d.vp_vs_n = 0;
++        sj_release(good); vsb->lpVtbl->Release(vsb);
++        async_shutdown(1);
++        CHECK(s_sj_allocs == s_sj_frees, "every job object freed");
++    } else if (!strcmp(mode, "scribble")) {
++        CHECK(async_on(), "two workers");
++        ShaderJob* j = make_scribbled_job(dev, rs);
++        CHECK(j != NULL, "sj_new_fp made a job");
++        if (j) {
++            sj_submit(j);
++            const int done = sj_wait(j, 20000.0);
++            CHECK(done && sj_state(j) == SJ_DONE && j->pso != NULL,
++                  "the caller's description, layout and VS reference gone: the worker still builds the pipeline");
++            if (sj_state(j) == SJ_FAILED) fprintf(stderr, "     hr 0x%08lX fail %d %s\n", j->hr, j->fail, j->err);
++            sj_release(j);
++        }
++        async_shutdown(1);
++        CHECK(s_sj_allocs == s_sj_frees, "every job object freed");
++    } else if (!strcmp(mode, "same")) {
++        CHECK(async_on() && s_sj_nthreads == 4, "four workers");
++        const double s0 = cmp_now_ms();
++        ID3DBlob* ref = NULL; ID3DBlob* e = NULL;
++        const HRESULT hr = D3DCompile(HEAVY_VS, strlen(HEAVY_VS), "guest_vp2", NULL, NULL, "main", "vs_5_0", 0, 0, &ref, &e);
++        const double serial_ms = cmp_now_ms() - s0;
++        if (e) e->lpVtbl->Release(e);
++        CHECK(SUCCEEDED(hr) && ref, "serial reference compile");
++        ShaderJob* js[24];
++        const double w0 = cmp_now_ms();
++        for (int i = 0; i < 24; i++) { js[i] = sj_new_vs(0x100u + (u32)i, HEAVY_VS, strlen(HEAVY_VS)); sj_submit(js[i]); }
++        int same = 1, done = 1; double busy = 0.0;
++        for (int i = 0; i < 24; i++) {
++            if (!sj_wait(js[i], 60000.0) || sj_state(js[i]) != SJ_DONE) { done = 0; continue; }
++            busy += js[i]->t_done - js[i]->t_start;
++            ID3DBlob* b = js[i]->blob;
++            if (!ref || b->lpVtbl->GetBufferSize(b) != ref->lpVtbl->GetBufferSize(ref) ||
++                memcmp(b->lpVtbl->GetBufferPointer(b), ref->lpVtbl->GetBufferPointer(ref), ref->lpVtbl->GetBufferSize(ref)) != 0) same = 0;
++        }
++        const double wall = cmp_now_ms() - w0;
++        int overlaps = 0;
++        for (int i = 0; i < 24; i++) for (int k = i + 1; k < 24; k++)
++            if (js[i]->t_start < js[k]->t_done && js[k]->t_start < js[i]->t_done) overlaps++;
++        fprintf(stderr, "     serial compile %.1f ms; 24 on 4 workers: %.1f ms wall, %.1f ms of build time (%.2fx), %d overlapping pairs\n",
++                serial_ms, wall, busy, wall > 0.0 ? busy / wall : 0.0, overlaps);
++        CHECK(done, "24 concurrent builds of one program all finish");
++        CHECK(same, "each is byte-identical to the serial D3DCompile");
++        CHECK(overlaps > 0, "they ran at the same time (overlapping build intervals)");
++        for (int i = 0; i < 24; i++) sj_release(js[i]);
++        if (ref) ref->lpVtbl->Release(ref);
++        async_shutdown(1);
++        CHECK(s_sj_allocs == s_sj_frees, "every job object freed");
++    } else if (!strcmp(mode, "cache1") || !strcmp(mode, "cache2")) {
++        char src[8][256];
++        for (int i = 0; i < 8; i++)
++            snprintf(src[i], sizeof src[i], "float4 main(float4 a : ATTR0) : SV_Position { return a * %d.0 + float4(%d, 0, 0, 1); }\n", i + 2, i);
++        if (!strcmp(mode, "cache1")) {
++            CHECK(async_on(), "two workers");
++            ShaderJob* js[8];
++            for (int i = 0; i < 8; i++) { js[i] = sj_new_vs(0x200u + (u32)i, src[i], strlen(src[i])); sj_submit(js[i]); }
++            int ok = 1;
++            for (int i = 0; i < 8; i++) { if (!sj_wait(js[i], 20000.0) || sj_state(js[i]) != SJ_DONE) ok = 0; sj_release(js[i]); }
++            CHECK(ok, "8 programs built by the workers");
++            AcquireSRWLockExclusive(&s_shc_lock); const u32 n = s_shc_n, c = s_shc_compiled; ReleaseSRWLockExclusive(&s_shc_lock);
++            CHECK(n == 8 && c == 8, "8 compiles, 8 records in the 0065 cache");
++            async_shutdown(1);
++            shc_close();
++        } else {
++            int hits = 0;
++            for (int i = 0; i < 8; i++) { ID3DBlob* b = NULL; if (guest_compile_cached(src[i], strlen(src[i]), "vs_5_0", &b)) { hits++; b->lpVtbl->Release(b); } }
++            CHECK(hits == 8 && s_shc_compiled == 0, "the next run finds all 8 with guest_compile_cached and compiles nothing");
++            shc_close();
++            remove("async_cache.bin");
++        }
++    }
++#else
++    else CHECK(0, "0071 present (D3D12_ASYNC_SHADERS)");
++#endif
++    fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++    return failures ? 1 : 0;
++}
+diff --git a/libs/video/tests/test_d3d12_async_queue.c b/libs/video/tests/test_d3d12_async_queue.c
+new file mode 100644
+index 0000000..e4630da
+--- /dev/null
++++ b/libs/video/tests/test_d3d12_async_queue.c
+@@ -0,0 +1,281 @@
++/* 0071: the shader build queue of the default D3D12 backend, with fake builds and no device.
++ *   "queue"    (D3D12_ASYNC_SHADERS=3): 200 fake builds (some failing) all finish with their own results, more than one runs at
++ *              a time, every job object is freed; a short wait times out near its deadline (polled, not rounded up to the system
++ *              timer) and a long wait wakes as soon as the build lands; 4 threads x 2000 compile_note calls count 8000 (9203's
++ *              counters under their lock); write-back draws are recognised (rt_wb_plan); eviction keeps entries still building.
++ *   "shutdown" (D3D12_ASYNC_SHADERS=2): with two long builds running and 50 queued, async_shutdown cancels the queued ones, lets
++ *              the running ones finish, joins both workers quickly; a build submitted afterwards is cancelled at once; async_on
++ *              then says off; nothing leaks.
++ *   "off"      (unset): async_on is 0, no worker exists, eviction is the old slot-0 / entry-0 eviction.
++ *   "screen"   (D3D12_ASYNC_SKIP=screen): only a draw to the display may be skipped; offscreen, depth-only and written-back wait.
++ *   "exit" / "exit2" (2 workers, D3D12_SHADER_CACHE): exit(0) with builds running and queued, the way the game ends: the atexit
++ *              join finishes the running builds and joins both workers within 2 s; the next process reads every record of the
++ *              cache file whole (no torn tail) and finds them with guest_compile_cached.
++ * "queue" also checks that a queued build the draw pass waits for is moved to the head of the queue (sj_bump).
++ * Not covered: the replay's skip of a draw (render_frame, device). python3 tools/test_d3d12_async_queue.py */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_d3d12_backend.c"
++
++u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
++static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); return 0; }
++unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
++u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
++int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
++void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
++u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory write"); }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 0; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
++                            else fprintf(stderr, "ok   %s\n", name); } while (0)
++
++#ifdef RSX_ASYNC_0071
++static volatile LONG s_running_now, s_running_max, s_gate;
++static void spin_us(double us) { const double end = cmp_now_ms() + us / 1000.0; while (cmp_now_ms() < end) YieldProcessor(); }
++static void fake_run(ShaderJob* j)
++{
++    const LONG now = InterlockedIncrement(&s_running_now);
++    for (LONG m = s_running_max; now > m; m = s_running_max) InterlockedCompareExchange(&s_running_max, now, m);
++    spin_us(250.0 * (j->test_i % 4));
++    j->test_p = (void*)(uintptr_t)(j->test_i * 2 + 1);
++    if (j->test_i % 10 == 7) { j->hr = E_FAIL; j->fail = SJ_FAIL_COMPILE; } else j->hr = S_OK;
++    InterlockedDecrement(&s_running_now);
++}
++static void gate_run(ShaderJob* j) { while (!s_gate) YieldProcessor(); j->hr = S_OK; }
++static void long_run(ShaderJob* j) { spin_us(150000.0); j->hr = S_OK; }   /* 150 ms */
++static ShaderJob* fake(int i, void (*run)(ShaderJob*))
++{
++    ShaderJob* j = sj_new('t', (u32)i, "x", 1, "fake", "none", run);
++    j->test_i = i;
++    return j;
++}
++static DWORD WINAPI note_thread(LPVOID p)
++{
++    (void)p;
++    for (int i = 0; i < 2000; i++) compile_note("pipeline", 0x1234u, cmp_now_ms());
++    return 0;
++}
++static volatile LONG s_order;
++static void order_run(ShaderJob* j) { j->test_p = (void*)(uintptr_t)InterlockedIncrement(&s_order); j->hr = S_OK; }
++static const char* HEAVY =
++    "cbuffer C : register(b0) { float4 k[64]; };\n"
++    "float4 main(float4 a : ATTR0) : SV_Position {\n"
++    "  float4 r = a * %d.0;\n"
++    "  [unroll] for (int i = 0; i < 64; i++) { r = r * k[i] + sin(r.yzwx * k[(i * 7) & 63]); r.x += dot(r, k[(i * 3) & 63]); }\n"
++    "  return r; }\n";
++static double s_t_exit;
++static void exit_check(void)   /* registered before async_on, so it runs after async_atexit (atexit is last in, first out) */
++{
++    const double took = cmp_now_ms() - s_t_exit;
++    fprintf(stderr, "     exit: atexit join done %.1f ms after exit(0)\n", took);
++    CHECK(s_sj_nthreads == 0 && s_sj_stop, "exit(0): the atexit handler stopped and joined the workers");
++    CHECK(took < 2000.0, "within 2 s");
++    fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++    fflush(stderr);
++    if (failures) _exit(1);
++}
++static DWORD WINAPI open_gate_later(LPVOID p) { Sleep((DWORD)(uintptr_t)p); InterlockedExchange(&s_gate, 1); return 0; }
++
++static void eviction_checks(int async_mode)
++{
++    memset(s_d3d.vp_vs, 0, sizeof s_d3d.vp_vs);
++    for (int i = 0; i < VP_VS_CACHE; i++) s_d3d.vp_vs[i].hash = (u32)i;
++    s_d3d.vp_vs_n = VP_VS_CACHE;
++    ShaderJob* a = async_mode ? fake(1, gate_run) : NULL;   /* never submitted: QUEUED, i.e. still building */
++    ShaderJob* b = async_mode ? fake(2, gate_run) : NULL;
++    s_d3d.vp_vs[0].job = a; s_d3d.vp_vs[1].job = b;
++    const int slot = vp_vs_evict_one();
++    if (async_mode)
++        CHECK(slot == VP_VS_CACHE - 1 && s_d3d.vp_vs[0].job == a && s_d3d.vp_vs[1].job == b && s_d3d.vp_vs[2].hash == 3,
++              "VS cache full: the two entries still building stay, the oldest settled one (hash 2) goes");
++    else
++        CHECK(slot == VP_VS_CACHE - 1 && s_d3d.vp_vs[0].hash == 1, "VS cache full, synchronous: slot 0 goes, as before");
++    s_d3d.vp_vs[0].job = s_d3d.vp_vs[1].job = NULL;
++    sj_release(a); sj_release(b);
++
++    memset(s_d3d.vp_fp, 0, sizeof s_d3d.vp_fp);
++    for (int i = 0; i < VP_FP_CACHE; i++) s_d3d.vp_fp[i].fp_addr = (u32)i;
++    s_d3d.vp_fp_n = VP_FP_CACHE;
++    ShaderJob* c = async_mode ? fake(3, gate_run) : NULL;
++    s_d3d.vp_fp[0].job = c;
++    vp_fp_evict_one();
++    if (async_mode)
++        CHECK(s_d3d.vp_fp_n == VP_FP_CACHE - 1 && s_d3d.vp_fp[0].job == c && s_d3d.vp_fp[1].fp_addr == 2,
++              "FP cache full: the entry still building stays, the oldest settled one goes");
++    else
++        CHECK(s_d3d.vp_fp_n == VP_FP_CACHE - 1 && s_d3d.vp_fp[0].fp_addr == 1, "FP cache full, synchronous: entry 0 goes, as before");
++    s_d3d.vp_fp[0].job = NULL;
++    sj_release(c);
++    s_d3d.vp_vs_n = 0; s_d3d.vp_fp_n = 0;
++}
++#endif
++
++int main(int argc, char** argv)
++{
++    const char* mode = argc > 1 ? argv[1] : "queue";
++    _putenv("RSX_COMPILE_LOG_MS=-1");
++    if (!strcmp(mode, "queue")) _putenv("D3D12_ASYNC_SHADERS=3");
++    if (!strcmp(mode, "shutdown") || !strcmp(mode, "exit") || !strcmp(mode, "exit2")) _putenv("D3D12_ASYNC_SHADERS=2");
++    if (!strcmp(mode, "exit") || !strcmp(mode, "exit2")) _putenv("D3D12_SHADER_CACHE=exit_cache.bin");
++    if (!strcmp(mode, "exit")) remove("exit_cache.bin");
++    if (!strcmp(mode, "screen")) _putenv("D3D12_ASYNC_SKIP=screen");
++#ifndef RSX_ASYNC_0071
++    CHECK(0, "0071 present (the build queue)");
++#else
++    if (!strcmp(mode, "off")) {
++        CHECK(!async_on() && s_sj_nthreads == 0, "unset: no workers, synchronous builds");
++        eviction_checks(0);
++    } else if (!strcmp(mode, "queue")) {
++        CHECK(async_on() && s_sj_nthreads == 3, "D3D12_ASYNC_SHADERS=3: three workers");
++        ShaderJob* js[200];
++        for (int i = 0; i < 200; i++) { js[i] = fake(i, fake_run); sj_submit(js[i]); }
++        int finished = 1, right = 1;
++        for (int i = 0; i < 200; i++) {
++            if (!sj_wait(js[i], 10000.0)) finished = 0;
++            const LONG st = sj_state(js[i]);
++            const int want = (i % 10 == 7) ? SJ_FAILED : SJ_DONE;
++            if (st != want || js[i]->test_p != (void*)(uintptr_t)(i * 2 + 1)) right = 0;
++        }
++        CHECK(finished, "200 builds all finish");
++        CHECK(right, "each has its own result; the failing ones are FAILED, the rest DONE");
++        CHECK(s_running_max >= 2, "more than one build ran at a time");
++        for (int i = 0; i < 200; i++) sj_release(js[i]);
++        CHECK(s_sj_allocs == 200 && s_sj_frees == 200, "every job object freed");
++
++        s_gate = 0;
++        ShaderJob* g = fake(900, gate_run); sj_submit(g);
++        double t0 = cmp_now_ms();
++        const int early = sj_wait(g, 3.0);
++        double took = cmp_now_ms() - t0;
++        fprintf(stderr, "     short wait timed out after %.2f ms (asked 3)\n", took);
++        CHECK(!early && took >= 2.9 && took < 8.0, "a 3 ms wait on a running build times out near 3 ms");
++        HANDLE ot = CreateThread(NULL, 0, open_gate_later, (LPVOID)(uintptr_t)60, 0, NULL);
++        t0 = cmp_now_ms();
++        const int done = sj_wait(g, 5000.0);
++        took = cmp_now_ms() - t0;
++        fprintf(stderr, "     long wait returned after %.1f ms (the build was let go after about 60)\n", took);
++        CHECK(done && took >= 40.0 && took < 400.0, "a long wait wakes when the build lands, not at its timeout");
++        WaitForSingleObject(ot, INFINITE); CloseHandle(ot);
++        sj_release(g);
++
++        HANDLE th[4];
++        for (int i = 0; i < 4; i++) th[i] = CreateThread(NULL, 0, note_thread, NULL, 0, NULL);
++        WaitForMultipleObjects(4, th, TRUE, INFINITE);
++        for (int i = 0; i < 4; i++) CloseHandle(th[i]);
++        CHECK(s_cmp_n == 8000 && s_perf_cmp_n == 8000, "4 threads x 2000 compile notes: 8000 counted (9203 under its lock)");
++
++        static D3D12DrawRecord dr;
++        memset(&dr, 0, sizeof dr);
++        dr.is_vp = 1; dr.rt_off = 0x02A44080u; dr.rt_main[0] = 1; dr.rt_fmt = 8u; dr.rt_w = dr.rt_h = 128; dr.clip_w = dr.clip_h = 128;
++        const int wb = dr_writes_back(&dr);
++        dr.rt_main[0] = 0; const int local = dr_writes_back(&dr);
++        dr.rt_main[0] = 1; dr.no_color = 1; const int nocolor = dr_writes_back(&dr);
++        CHECK(wb == 1 && local == 0 && nocolor == 0, "a 128x128 A8R8G8B8 main-memory target is written back (never skipped); local or no colour is not");
++
++        dr.no_color = 0; dr.rt_off = 0x0E5D0000u; dr.rt_main[0] = 0;
++        const int off_wait = dr_must_wait(&dr);
++        dr.rt_off = 0; const int screen_wait = dr_must_wait(&dr);
++        CHECK(off_wait == 0 && screen_wait == 0, "default: offscreen and display draws may be skipped (only written-back ones wait)");
++
++        s_gate = 0;
++        ShaderJob* gates[3];
++        for (int i = 0; i < 3; i++) { gates[i] = fake(500 + i, gate_run); sj_submit(gates[i]); }
++        for (int i = 0; i < 3; i++) while (sj_state(gates[i]) != SJ_RUNNING) SwitchToThread();   /* every worker held */
++        ShaderJob* ord[20];
++        for (int i = 0; i < 20; i++) { ord[i] = fake(600 + i, order_run); sj_submit(ord[i]); }
++        sj_bump(ord[19]);
++        InterlockedExchange(&s_gate, 1);
++        int all = 1; for (int i = 0; i < 20; i++) all &= sj_wait(ord[i], 5000.0);
++        u32 first = 0xFFFFFFFFu; int who = -1;
++        for (int i = 0; i < 20; i++) { const u32 o = (u32)(uintptr_t)ord[i]->test_p; if (o < first) { first = o; who = i; } }
++        CHECK(all && who == 19, "a queued build the draw pass waits for jumps the queue: the last of 20 starts first");
++        for (int i = 0; i < 3; i++) { sj_wait(gates[i], 5000.0); sj_release(gates[i]); }
++        for (int i = 0; i < 20; i++) sj_release(ord[i]);
++
++        eviction_checks(1);
++        async_shutdown(1);
++        CHECK(s_sj_allocs == s_sj_frees, "after shutdown: every job object freed");
++    } else if (!strcmp(mode, "screen")) {
++        static D3D12DrawRecord dr;
++        memset(&dr, 0, sizeof dr);
++        dr.is_vp = 1; dr.rt_fmt = 8u; dr.rt_w = dr.rt_h = 128; dr.clip_w = dr.clip_h = 128;
++        const int screen = dr_must_wait(&dr);
++        dr.rt_off = 0x0E5D0000u; const int off = dr_must_wait(&dr);
++        dr.rt_off = 0; dr.no_color = 1; dr.zeta_off = 0x0E9D0000u; const int depth = dr_must_wait(&dr);
++        dr.no_color = 0; dr.rt_off = 0x02A44080u; dr.rt_main[0] = 1; const int wb = dr_must_wait(&dr);
++        CHECK(screen == 0 && off == 1 && depth == 1 && wb == 1,
++              "D3D12_ASYNC_SKIP=screen: only a display draw may be skipped; offscreen, depth-only and written-back wait");
++    } else if (!strcmp(mode, "exit")) {
++        atexit(exit_check);
++        CHECK(async_on() && s_sj_nthreads == 2, "two workers");
++        ShaderJob* js[8]; static char src[8][1024];
++        for (int i = 0; i < 8; i++) { snprintf(src[i], sizeof src[i], HEAVY, i + 2); js[i] = sj_new_vs(0x300u + (u32)i, src[i], strlen(src[i])); sj_submit(js[i]); }
++        sj_wait(js[0], 20000.0); sj_wait(js[1], 20000.0);   /* at least two records written; the rest running or queued */
++        int running = 0; for (int i = 0; i < 8; i++) running += sj_state(js[i]) == SJ_RUNNING;
++        fprintf(stderr, "     exit(0) with %d builds running\n", running);
++        s_t_exit = cmp_now_ms();
++        exit(0);   /* the jobs are not released: exit does not return */
++    } else if (!strcmp(mode, "exit2")) {
++        FILE* f = fopen("exit_cache.bin", "rb");
++        int records = 0, whole = 1; long end = 0;
++        if (!f) whole = 0;
++        else {
++            char magic[8];
++            if (fread(magic, 1, 8, f) != 8 || memcmp(magic, s_shc_magic, 8)) whole = 0;
++            for (;;) {
++                u64 k[2]; u32 hdr[3];
++                if (fread(k, 8, 2, f) != 2) break;
++                if (fread(hdr, 4, 3, f) != 3 || hdr[1] < 4u || hdr[1] > (4u << 20)) { whole = 0; break; }
++                u8* b = (u8*)malloc(hdr[1]);
++                if (!b || fread(b, 1, hdr[1], f) != hdr[1] || shc_crc32(b, hdr[1]) != hdr[2]) { whole = 0; free(b); break; }
++                free(b); records++;
++            }
++            end = ftell(f); fseek(f, 0, SEEK_END); if (ftell(f) != end) whole = 0;
++            fclose(f);
++        }
++        fprintf(stderr, "     the cache file holds %d records\n", records);
++        CHECK(whole && records >= 2, "the next process reads every record whole (no torn tail after exit)");
++        int hits = 0; static char src[8][1024];
++        for (int i = 0; i < 8; i++) {
++            snprintf(src[i], sizeof src[i], HEAVY, i + 2);
++            ID3DBlob* b = NULL; if (guest_compile_cached(src[i], strlen(src[i]), "vs_5_0", &b)) { hits++; b->lpVtbl->Release(b); }
++        }
++        CHECK(hits == records, "guest_compile_cached finds each of them");
++        shc_close();
++        remove("exit_cache.bin");
++    } else if (!strcmp(mode, "shutdown")) {
++        CHECK(async_on() && s_sj_nthreads == 2, "D3D12_ASYNC_SHADERS=2: two workers");
++        ShaderJob* l1 = fake(1, long_run); ShaderJob* l2 = fake(2, long_run);
++        sj_submit(l1); sj_submit(l2);
++        while (sj_state(l1) != SJ_RUNNING || sj_state(l2) != SJ_RUNNING) SwitchToThread();
++        ShaderJob* q[50];
++        for (int i = 0; i < 50; i++) { q[i] = fake(10 + i, fake_run); sj_submit(q[i]); }
++        const double t0 = cmp_now_ms();
++        async_shutdown(0);
++        const double took = cmp_now_ms() - t0;
++        fprintf(stderr, "     shutdown took %.1f ms\n", took);
++        int cancelled = 0; for (int i = 0; i < 50; i++) cancelled += sj_state(q[i]) == SJ_CANCELLED;
++        CHECK(cancelled == 50, "the 50 queued builds are cancelled");
++        CHECK(sj_state(l1) == SJ_DONE && sj_state(l2) == SJ_DONE, "the two running builds finish");
++        CHECK(took < 1000.0 && s_sj_nthreads == 0, "both workers joined within a second");
++        ShaderJob* late = fake(99, fake_run); sj_submit(late);
++        CHECK(sj_state(late) == SJ_CANCELLED && !async_on(), "a build submitted after shutdown is cancelled at once; async is off");
++        sj_release(late); sj_release(l1); sj_release(l2);
++        for (int i = 0; i < 50; i++) sj_release(q[i]);
++        CHECK(s_sj_allocs == 53 && s_sj_frees == 53, "every job object freed");
++        async_shutdown(1);   /* idempotent */
++    }
++#endif
++    fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++    return failures ? 1 : 0;
++}
+diff --git a/tools/test_d3d12_async_pso.py b/tools/test_d3d12_async_pso.py
+new file mode 100644
+index 0000000..7ae68cd
+--- /dev/null
++++ b/tools/test_d3d12_async_pso.py
+@@ -0,0 +1,49 @@
++#!/usr/bin/env python3
++"""0071: guest shader and pipeline builds on worker threads on a WARP device: vp_get_vs / vp_get_fp_pso in async and synchronous mode, the job constructor's copies, concurrent D3DCompile output, the 0065 cache from workers (Windows).
++
++Builds libs/video/tests/test_d3d12_async_pso.c (which includes rsx_d3d12_backend.c) with clang-cl and runs it: async, sync, scribble, same, cache1, cache2 (one folder). Skips off Windows."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_d3d12_async_pso.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc or "clang" not in cc.lower():
++        print("SKIP: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 0
++    with tempfile.TemporaryDirectory(prefix="d3d12-async-pso-") as tmp:
++        exe = Path(tmp) / "test_d3d12_async_pso.exe"
++        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
++               "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
++               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
++               "user32.lib", "gdi32.lib", "ole32.lib"]
++        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        for args in (["async"], ["sync"], ["scribble"], ["fail"], ["same"], ["cache1"], ["cache2"]):
++            run = subprocess.run([str(exe), *args], cwd=tmp, capture_output=True, text=True, timeout=120)
++            sys.stderr.write(run.stderr)
++            last = (run.stderr.strip().splitlines() or [""])[-1]
++            if run.returncode:
++                print("FAIL", args, last)
++                return 1
++            print("PASS async pso", args, last)
++        return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/test_d3d12_async_queue.py b/tools/test_d3d12_async_queue.py
+new file mode 100644
+index 0000000..d32b665
+--- /dev/null
++++ b/tools/test_d3d12_async_queue.py
+@@ -0,0 +1,49 @@
++#!/usr/bin/env python3
++"""0071: the shader build queue (fake builds, no device): results, concurrency, waits, 9203 counters under threads, write-back draws, eviction of entries still building, shutdown (Windows).
++
++Builds libs/video/tests/test_d3d12_async_queue.c (which includes rsx_d3d12_backend.c) with clang-cl and runs it three times: queue, shutdown, off. Skips off Windows."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_d3d12_async_queue.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc or "clang" not in cc.lower():
++        print("SKIP: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 0
++    with tempfile.TemporaryDirectory(prefix="d3d12-async-queue-") as tmp:
++        exe = Path(tmp) / "test_d3d12_async_queue.exe"
++        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
++               "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
++               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
++               "user32.lib", "gdi32.lib", "ole32.lib"]
++        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        for args in (["queue"], ["shutdown"], ["off"], ["screen"], ["exit"], ["exit2"]):
++            run = subprocess.run([str(exe), *args], cwd=tmp, capture_output=True, text=True, timeout=120)
++            sys.stderr.write(run.stderr)
++            last = (run.stderr.strip().splitlines() or [""])[-1]
++            if run.returncode:
++                print("FAIL", args, last)
++                return 1
++            print("PASS async queue", args, last)
++        return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+-- 
+2.54.0.windows.1
+

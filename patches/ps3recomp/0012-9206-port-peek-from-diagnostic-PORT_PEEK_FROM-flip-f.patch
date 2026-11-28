@@ -1,0 +1,37 @@
+From e3f97c6fe9189d714db9d4a96419a7b736c52f86 Mon Sep 17 00:00:00 2001
+From: integration <integration@local>
+Date: Sat, 28 Nov 2026 15:06:59 +0000
+Subject: [PATCH 12/15] 9206-port-peek-from (diagnostic: PORT_PEEK_FROM=<flip>
+ for the 9005 peek printer, as in work/port-0150)
+
+---
+ libs/video/cellGcmSys.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 1f6f0a2..62cad88 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -3638,8 +3638,9 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
+      *     PORT_POKE_AFTER flips have passed (default 0), so a value the game sets
+      *     at level start stays overridden. Both off unless set. */
+     { static int inited = 0; static u32 pk_ea[8], pk_n[8], np = 0, every = 150, after = 0;
+-      static u32 po_w[8], po_ea[8], po_v[8], no = 0; static unsigned long long flips = 0, prints = 0;
++      static u32 po_w[8], po_ea[8], po_v[8], no = 0; static unsigned long long flips = 0, prints = 0, peek_from = 0;
+       if (!inited) { inited = 1; const char* e;
++          if ((e = getenv("PORT_PEEK_FROM")) != NULL) peek_from = (unsigned long long)atoll(e);   /* 9206: first flip to print at */
+           if ((e = getenv("PORT_PEEK")) != NULL) { const char* s = e;
+               while (*s && np < 8) { unsigned a = 0, n = 0; if (sscanf(s, "%x:%u", &a, &n) == 2) { pk_ea[np] = a; pk_n[np] = n > 16 ? 16 : n; np++; }
+                   s = strchr(s, ','); if (!s) break; s++; } }
+@@ -3649,7 +3650,7 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
+                   s = strchr(s, ','); if (!s) break; s++; } }
+           if ((e = getenv("PORT_POKE_AFTER")) != NULL) after = (u32)atoi(e); }
+       ++flips;
+-      if (np && (flips % every) == 0 && prints < 60) { prints++;
++      if (np && flips >= peek_from && (flips % every) == 0 && prints < 60) { prints++;
+           for (u32 k = 0; k < np; k++) { fprintf(stderr, "[peek] flip %llu 0x%08X:", flips, pk_ea[k]);
+               for (u32 j = 0; j < pk_n[k]; j++) { u32 w = vm_read32(pk_ea[k] + 4 * j); float f; memcpy(&f, &w, 4);
+                   fprintf(stderr, " %08X(%g)", w, (double)f); }
+-- 
+2.54.0.windows.1
+

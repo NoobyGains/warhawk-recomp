@@ -1,0 +1,213 @@
+From 041584bcc65d054a9e4606b9048b5f1043d0c5e9 Mon Sep 17 00:00:00 2001
+From: integration <integration@localhost>
+Date: Sat, 28 Nov 2026 16:08:34 +0000
+Subject: [PATCH 14/15] renderer 0073-d3d12-fp-unit-state-sampled-only (sha
+ 7861df3b)
+
+---
+ libs/video/rsx_d3d12_backend.c          | 67 +++++++++++++++++++++++++
+ libs/video/tests/test_d3d12_async_pso.c | 57 ++++++++++++++++++++-
+ tools/test_d3d12_async_pso.py           |  3 +-
+ 3 files changed, 125 insertions(+), 2 deletions(-)
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index a8df79d..2ecc079 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -5071,6 +5071,40 @@ static void async_frame_report(void)
+     s_async_skip_batch = 0; s_async_skip_screen = 0; s_async_skip_off = 0; s_async_skip_depth = 0;
+     s_async_waits_batch = 0; s_async_wait_batch_ms = 0.0;
+ }
++/* 0073: the texture units a fragment program samples, by its code hash (rsx_fp_texture_units, which since 0074 walks the
++ * program as the decompiler's body does). One scan per program instead of one per call; an entry is used only for the same
++ * hash and the same program size (the caller's). */
++#define RSX_FP_UNIT_MASK_0073 1
++static u32 fp_sampled_units(const u8* ucode, u32 uhash, u32 size)
++{
++    static struct { u32 hash, size, units; int valid; } cache[1024];
++    const u32 i = (uhash ^ (uhash >> 10)) & 1023u;
++    if (cache[i].valid && cache[i].hash == uhash && cache[i].size == size) return cache[i].units;
++    const u32 units = rsx_fp_texture_units(ucode, 4096);
++    cache[i].hash = uhash; cache[i].size = size; cache[i].units = units; cache[i].valid = 1;
++    return units;
++}
++/* 0073: does the unit scan walk a program as the decompiler's body does (0074)? A model program: an IFE whose word reads CONST
++ * (the body takes the next 16 bytes as its inline constant), 16 bytes shaped like a MOV with a CONST source, then TEX on unit
++ * 11. The old scan (inline constants only after non-branches) skips the TEX and misses unit 11; then masking by its result
++ * could declare a sampled cube or volume unit 2D, so the masking stays off (one line). Checked once. */
++static int fp_unit_mask_on(void)
++{
++    static int on = -1;
++    if (on >= 0) return on;
++    static const u32 w[12] = { 0x02000000u, 0x001C0002u, 0x8000000Cu, 0x0000000Cu,    /* IFE, src0 type CONST, end at word 12 */
++                               0x01001E00u, 0x1C9DC802u, 0u, 0u,                      /* MOV r0, CONST (the body's constant) */
++                               0x17169E01u, 0x1C9DC801u, 0u, 0u };                    /* TEX r0, TC0, unit 11 (END) */
++    u8 prog[64] = {0};
++    for (int i = 0; i < 12; i++) {   /* stored so that rsx_fp_read_word returns w[i] (halfword-swapped, big-endian bytes) */
++        const u32 be = (w[i] << 16) | (w[i] >> 16);
++        prog[i * 4 + 0] = (u8)(be >> 24); prog[i * 4 + 1] = (u8)(be >> 16); prog[i * 4 + 2] = (u8)(be >> 8); prog[i * 4 + 3] = (u8)be;
++    }
++    on = (rsx_fp_texture_units(prog, sizeof prog) >> 11) & 1u;
++    if (!on) fprintf(stderr, "[FPUNITS] the texture-unit scan does not walk programs as the decompiler body does (0074 missing): "
++                             "unit state of unsampled units is not masked (0073 off)%c", 10);
++    return on;
++}
+ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
+                                           DXGI_FORMAT rtfmt, u32 ctrl, u32 cmask, u32 cull,
+                                           u32 cube_mask, u32 vol_mask, u32 unnorm_mask, const u32 unnorm_dim[16][3], u64 zs,
+@@ -5124,9 +5158,11 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+      * so hashing them made the pipeline key move every draw. */
+     u32 uhash;
+     int fp_buffered = 0;
++    u32 fp_usz = 0;   /* 0073: the program's size, for fp_sampled_units */
+     {
+         u32 usz = rsx_fp_program_size(vm_base + off, 4096);
+         if (usz == 0) usz = 64;
++        fp_usz = usz;   /* 0073 */
+         s_perf_pso_hashbytes += (int)usz;
+         int nk = -1;
+         const u32 chash = rsx_fp_code_hash_ex(vm_base + off, 4096, &nk);
+@@ -5141,6 +5177,25 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+             uhash = chash;
+         }
+     }
++    /* 0073: a texture bound on a unit the program does not sample changes nothing it draws, so its kind (cube, volume, depth
++     * comparison, unnormalized size) stays out of the decompiled text, the 0065 cache key and the pipeline key. A cube or
++     * volume left on an unsampled unit changed the declarations (the 16-entry array against one per unit, or the kind of an
++     * unused per-unit one): other text, the same compiled shader. Every such combination was also another pipeline. The SRVs
++     * bound for the draw are untouched (the replay builds them from the draw record). */
++    const u32 used = fp_unit_mask_on() ? fp_sampled_units(vm_base + off, uhash, fp_usz) : 0xFFFFu;
++    {
++        cube_mask &= used; vol_mask &= used;
++        if (shadow_mask & ~used) {
++            for (int u = 0; u < 16; u++) if (!(used & (1u << u))) sk[u] = 0;
++            shadow_mask &= used;
++        }
++        if (unnorm_mask & ~used) {
++            if (unnorm_dim != (const u32 (*)[3])ud_local) memcpy(ud_local, unnorm_dim, sizeof ud_local);
++            for (int u = 0; u < 16; u++) if (!(used & (1u << u))) ud_local[u][0] = ud_local[u][1] = ud_local[u][2] = 0;
++            unnorm_dim = (const u32 (*)[3])ud_local;
++            unnorm_mask &= used;
++        }
++    }
+     /* Which diagnostic, if any, applies to this program. FP_SKIP wins over FP_IDCOLOR over FP_TEX. A recoloured or
+      * sampled program must not discard what the program would have: the alpha test is left off for it. */
+     int dbg_skip = 0, dbg_id = 0, dbg_tex = 0;
+@@ -5259,6 +5314,18 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+                                                                  NULL, NULL, NULL, hlsl, sizeof(hlsl), NULL);
+     }
+     if (n <= 0) { static int _e=0; if(PS3_LOG_FIRST(_e, 16)) printf("[FP] decompile fail (fp=0x%08X)\n", fp_addr); s_fp_null_reason = FPNULL_DECOMPILE; return NULL; }
++    /* 0073: the unit masks above trust the unit scan; say so if the decompiled body samples a unit it did not find (a cube or
++     * volume there would then be declared 2D). Only on a miss, before any compile. */
++    for (u32 u = 0; u < 16; u++) {
++        if (used & (1u << u)) continue;
++        char a[24], b[24];
++        snprintf(a, sizeof a, "rsx_tex[%u].", u); snprintf(b, sizeof b, "rsx_tex%u.", u);
++        if (strstr(hlsl, a) || strstr(hlsl, b)) {
++            static int said;
++            if (said < 8) { said++; fprintf(stderr, "[FPUNITS] fp=0x%08X samples unit %u, which the unit scan (mask 0x%04X) missed: its unit state was left out%c", fp_addr, u, used, 10); }
++            break;
++        }
++    }
+     if (unnorm_mask) {
+         rsx_fp_apply_unnorm_scale(hlsl, sizeof(hlsl), unnorm_mask, (const u32 (*)[3])unnorm_dim, cube_mask, vol_mask);
+     }
+diff --git a/libs/video/tests/test_d3d12_async_pso.c b/libs/video/tests/test_d3d12_async_pso.c
+index df62f00..043db62 100644
+--- a/libs/video/tests/test_d3d12_async_pso.c
++++ b/libs/video/tests/test_d3d12_async_pso.c
+@@ -17,6 +17,15 @@
+  *              (the PS reads an input the VS does not write) and a vertex-program job that does not compile: adopted, the FP
+  *              entries keep NULL with reason "D3DCompile failed" / "pipeline creation failed" and no job, and say so again on
+  *              the next lookup without a new build; the VS entry settles with no blob (the primary VS then serves, as before).
++ *   "warm_sync" + "hit_async", "warm_async" + "hit_sync" (one cache file per pair): the same vertex program and fragment
++ *              programs (one sampling a texture, one also with a cube texture bound on a unit it does not sample) built through
++ *              vp_get_vs / vp_get_fp_pso by one path are found in the 0065 cache by the other path: zero compiles, a hit for
++ *              each program. (Run 179, async on a warm cache, compiled 99 programs to run 178's 54 synchronous; only 3 of the
++ *              new keys were common, and 43 / 55 of the new programs compiled to bytes already in the file: the keys move
++ *              between runs on both paths. This pins that the two paths build the same key from the same draw.)
++ *              0073: a fourth draw, fp B with the cube on unit 0 (which it samples), must stay its own program and pipeline;
++ *              warming compiles 4 programs (VS, A, B, B-cube-0) and makes 3 pipelines: fp B with a cube texture on a unit it does
++ *              not sample is the same program and pipeline as fp B (5 and 4 without 0073: the warm modes FAIL there on behaviour).
+  * On a tree without 0071 every mode but "sync" fails at the marker check ("sync" passes: the old behaviour).
+  * Not covered: the replay's wait-or-skip of a draw in render_frame (device, full frame). python3 tools/test_d3d12_async_pso.py */
+ #ifdef NDEBUG
+@@ -143,6 +152,11 @@ int main(int argc, char** argv)
+     if (!strcmp(mode, "async") || !strcmp(mode, "scribble") || !strcmp(mode, "fail") || !strcmp(mode, "cache1") || !strcmp(mode, "cache2")) _putenv("D3D12_ASYNC_SHADERS=2");
+     if (!strcmp(mode, "same")) _putenv("D3D12_ASYNC_SHADERS=4");
+     if (!strcmp(mode, "cache1") || !strcmp(mode, "cache2")) _putenv("D3D12_SHADER_CACHE=async_cache.bin");
++    const int parity = !strncmp(mode, "warm_", 5) || !strncmp(mode, "hit_", 4);
++    if (parity) _putenv(!strcmp(mode, "warm_sync") || !strcmp(mode, "hit_async") ? "D3D12_SHADER_CACHE=parity1.bin" : "D3D12_SHADER_CACHE=parity2.bin");
++    if (!strcmp(mode, "warm_sync")) remove("parity1.bin");
++    if (!strcmp(mode, "warm_async")) remove("parity2.bin");
++    if (!strcmp(mode, "warm_async") || !strcmp(mode, "hit_async")) _putenv("D3D12_ASYNC_SHADERS=2");
+     if (!strcmp(mode, "cache1")) remove("async_cache.bin");
+     vm_base = (u8*)calloc(1, 0x10000);
+     ID3D12Device* dev = warp_device();
+@@ -151,7 +165,48 @@ int main(int argc, char** argv)
+     s_d3d.vp_ready = 1;                       /* the base VP pipeline is not under test (vp_get_vs would build it) */
+     s_d3d.width = 1280; s_d3d.height = 720;
+ 
+-    if (!strcmp(mode, "async") || !strcmp(mode, "sync")) {
++    if (parity) {
++        static rsx_state st;
++        memset(&st, 0, sizeof st);
++        rsx_state_init(&st);
++        rsx_test_vp_mov_out(st.vp_ucode + 0, 0, RSX_TEST_VP_SWZ_IDENT, 0, 0);
++        rsx_test_vp_mov_out(st.vp_ucode + 16, 3, RSX_TEST_VP_SWZ_IDENT, 1, 1);
++        st.vp_ucode_bytes = 32;
++        rsx_test_fp_mov_r0_col0(vm_base + 0x1000, RSX_TEST_FP_SWZ_IDENT);   /* fp A: no texture */
++        rsx_test_fp_tex_r0_tc0(vm_base + 0x2000, 0);                         /* fp B: samples unit 0 */
++        const int slot = vp_get_vs(&st);
++        static const u32 ud[16][3];
++        int built = 0, rounds = 0;
++        for (int which = 0; which < 4; which++) {
++            const u32 fp = which == 0 ? 0x1001u : 0x2001u;
++            /* fp B again with a cube texture on unit 3, which it does not sample; then with the cube on unit 0, which it does */
++            const u32 cube = which == 2 ? (1u << 3) : which == 3 ? 1u : 0u;
++            ID3D12PipelineState* pso = NULL;
++            for (int k = 0; k < 8 && !pso; k++) {
++                pso = vp_get_fp_pso(slot, fp, 0u, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 0u, 0xFu, 0u, cube, 0u, 0u, ud, 0ull, 7u, 0.0f, NULL, 0u);
++#ifdef RSX_ASYNC_0071
++                if (!pso && s_fp_null_reason == FPNULL_PENDING && s_async_pending) { rounds++; sj_wait(s_async_pending, 20000.0); }
++#endif
++            }
++            built += pso != NULL;
++        }
++        AcquireSRWLockExclusive(&s_shc_lock); const u32 compiled = s_shc_compiled, hits = s_shc_hits; ReleaseSRWLockExclusive(&s_shc_lock);
++        fprintf(stderr, "     %s: %u compiled, %u cache hits, %d pipelines, %d wait rounds\n", mode, compiled, hits, built, rounds);
++        CHECK(slot >= 0 && built == 4, "the vertex program and the four fragment-program draws all get pipelines");
++        if (!strncmp(mode, "warm_", 5)) {
++            CHECK(compiled >= 2, "warming: the programs are compiled and stored");
++            /* 0073: fp B with a cube texture on unit 3, which it does not sample, is fp B: one program, one pipeline */
++            CHECK(compiled == 4, "a cube on a unit fp B does not sample changes nothing, a cube on the unit it samples does: "
++                                 "4 programs (VS, A, B, B with cube unit 0), not 5");
++            CHECK(s_d3d.vp_fp_n == 3, "... and 3 pipelines, not 4");
++        }
++        else CHECK(compiled == 0 && hits >= 4, "the other path finds every program in the cache: no compile");
++#ifdef RSX_ASYNC_0071
++        async_shutdown(1);
++#endif
++        shc_close();
++    }
++    else if (!strcmp(mode, "async") || !strcmp(mode, "sync")) {
+         static rsx_state st;
+         memset(&st, 0, sizeof st);
+         rsx_state_init(&st);
+diff --git a/tools/test_d3d12_async_pso.py b/tools/test_d3d12_async_pso.py
+index 7ae68cd..d11a0a8 100644
+--- a/tools/test_d3d12_async_pso.py
++++ b/tools/test_d3d12_async_pso.py
+@@ -34,7 +34,8 @@ def main():
+             print("FAIL: fixture did not build")
+             print((r.stdout + r.stderr)[-6000:])
+             return 1
+-        for args in (["async"], ["sync"], ["scribble"], ["fail"], ["same"], ["cache1"], ["cache2"]):
++        for args in (["async"], ["sync"], ["scribble"], ["fail"], ["same"], ["cache1"], ["cache2"],
++                     ["warm_sync"], ["hit_async"], ["warm_async"], ["hit_sync"]):
+             run = subprocess.run([str(exe), *args], cwd=tmp, capture_output=True, text=True, timeout=120)
+             sys.stderr.write(run.stderr)
+             last = (run.stderr.strip().splitlines() or [""])[-1]
+-- 
+2.54.0.windows.1
+

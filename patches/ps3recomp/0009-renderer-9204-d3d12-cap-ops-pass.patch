@@ -1,0 +1,323 @@
+From a25d909cce99933281a090b7a9dd459def7b65e0 Mon Sep 17 00:00:00 2001
+From: integration <integration@local>
+Date: Sat, 28 Nov 2026 15:06:26 +0000
+Subject: [PATCH 09/15] renderer 9204-d3d12-cap-ops-pass
+
+---
+ libs/video/rsx_d3d12_backend.c         |  89 ++++++++++++++++++-
+ libs/video/tests/test_d3d12_cap_pass.c | 116 +++++++++++++++++++++++++
+ tools/test_d3d12_cap_pass.py           |  49 +++++++++++
+ 3 files changed, 250 insertions(+), 4 deletions(-)
+ create mode 100644 libs/video/tests/test_d3d12_cap_pass.c
+ create mode 100644 tools/test_d3d12_cap_pass.py
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 6e10ebc..bf3bfb9 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -2605,6 +2605,10 @@ static void cap_readback_write(ID3D12Resource* res, u32 w, u32 h, u32 dxgi,
+  *   RSX_CAP_OPS=<first>-<last>      after each op in the range (op numbers as in the manifest: draws AND clears) the
+  *                                   colour target(s) it bound are read back to frame_NN/opNNN_rt_XXXXXXXX.bmp, and the
+  *                                   op gets the full state block in the manifest
++ *                                   9204: a comma list of N, FIRST-LAST and "pass" (at most 8 ranges): "pass" pictures the
++ *                                   last op of every pass, i.e. before the next vertex-program op binds other colour targets,
++ *                                   another depth surface, switches colour/depth-only, or (between two draws) another
++ *                                   viewport: every pass's output in order, within the 400-picture budget
+  *   RSX_CAP_FULL=1                  the full state block for EVERY op
+  *   RSX_CAP_WHEN="white>40|black>40" self-triggering: pictures of the last RSX_CAP_WHEN_OPS ops (default 80) are queued for
+  *                                   every frame; at the end of the frame the backbuffer's white and black share is measured
+@@ -2623,6 +2627,7 @@ static u64 s_cap_pend_bytes;
+ static struct {
+     int parsed, list_on, ops_on, full;
+     u32 start, count, stride, op_first, op_last;
++    int pass_on; u32 nrng, rng_first[8], rng_last[8];   /* 9204: RSX_CAP_OPS items */
+     const char* at_file;
+     int when_on, when_n, when_log;                      /* RSX_CAP_WHEN */
+     cap_when_cond when_cond[CAP_WHEN_MAX_CONDS];
+@@ -2664,9 +2669,23 @@ static void cap_cfg_init(void)
+         s_cap.stride = (n >= 3 && c) ? c : 1;
+     }
+     const char* ops = getenv("RSX_CAP_OPS");
+-    if (ops && *ops) {
+-        if (cap_parse_ops(ops, &s_cap.op_first, &s_cap.op_last)) s_cap.ops_on = 1;
+-        else fprintf(stderr, "[RSXCAP] RSX_CAP_OPS=%s ignored (want N or FIRST-LAST, decimal op numbers)\n", ops);
++    if (ops && *ops) {   /* 9204: a comma list of N, FIRST-LAST and "pass" */
++        char item[64]; const char* q = ops; int bad = 0;
++        while (*q) {
++            const char* e = strchr(q, ',');
++            const size_t n = e ? (size_t)(e - q) : strlen(q);
++            if (n && n < sizeof item) {
++                memcpy(item, q, n); item[n] = 0;
++                u32 a, b;
++                if (!strcmp(item, "pass")) s_cap.pass_on = 1;
++                else if (s_cap.nrng < 8 && cap_parse_ops(item, &a, &b)) { s_cap.rng_first[s_cap.nrng] = a; s_cap.rng_last[s_cap.nrng] = b; s_cap.nrng++; }
++                else bad++;
++            } else if (n) bad++;
++            q += n; if (*q == ',') q++;
++        }
++        if (s_cap.nrng) { s_cap.op_first = s_cap.rng_first[0]; s_cap.op_last = s_cap.rng_last[0]; }
++        s_cap.ops_on = s_cap.nrng > 0 || s_cap.pass_on;
++        if (bad) fprintf(stderr, "[RSXCAP] RSX_CAP_OPS=%s: %d item(s) ignored (want N, FIRST-LAST or pass, comma separated, at most 8 ranges)\n", ops, bad);
+     }
+     { const char* f = getenv("RSX_CAP_FULL"); s_cap.full = (f && atoi(f) != 0) ? 1 : 0; }
+     { const char* f = getenv("RSX_CAP_AT"); s_cap.at_file = (f && *f) ? f : NULL; }
+@@ -2692,9 +2711,70 @@ static void cap_cfg_init(void)
+                "white >= %u, black <= %u\n", s_cap.when_n, s_cap.when_ops, s_cap.when_max, s_cap.when_gap, s_cap.when_hi, s_cap.when_lo);
+ }
+ 
++#define RSX_CAP_PASS_9204 1
++static int s_cap_pass_vp = 1;   /* 9204: viewport changes count as pass boundaries this frame (cap_pass_plan may turn it off) */
++/* 9204: an op that can get no picture (the replay reads nothing back for it): a depth-only op, or a clear that writes no colour. */
++static int cap_no_picture(const D3D12DrawRecord* r) { return r->no_color || (r->is_clear && !(r->clear_mask & 0xF0u)); }
++static int cap_same_targets(const D3D12DrawRecord* a, const D3D12DrawRecord* b)
++{
++    if ((a->no_color != 0) != (b->no_color != 0) || a->zeta_off != b->zeta_off) return 0;
++    if (!a->no_color && (a->rt_off != b->rt_off || memcmp(a->rt_mrt, b->rt_mrt, sizeof a->rt_mrt) != 0)) return 0;
++    return 1;
++}
++static int cap_same_vp(const D3D12DrawRecord* a, const D3D12DrawRecord* b)
++{
++    return a->vp_x == b->vp_x && a->vp_y == b->vp_y && a->vp_w == b->vp_w && a->vp_h == b->vp_h;
++}
++/* 9204: op ends a pass (RSX_CAP_OPS=pass): it can get a picture and the pass changes after it. Looking ahead over the
++ * vertex-program records: other colour targets, depth surface or colour/depth-only = a new pass; depth-only clears on the same
++ * targets are passed over (they get no picture, so the pass ends on the last op that can); with s_cap_pass_vp, for a draw, the
++ * next draw on the same targets with another viewport is a new pass even across a colour clear (a split screen may clear
++ * between its views); the frame's last op that can get a picture ends one. A draw the replay skips (0070/0071) gets none. */
++static int cap_pass_end(u32 op)
++{
++    if (op >= s_d3d.draw_count || op >= MAX_DRAWS) return 0;
++    const D3D12DrawRecord* a = &s_d3d.draws[op];
++    if (!a->is_vp || cap_no_picture(a)) return 0;
++    for (u32 n = op + 1; n < s_d3d.draw_count && n < MAX_DRAWS; n++) {
++        const D3D12DrawRecord* b = &s_d3d.draws[n];
++        if (!b->is_vp) continue;
++        if (!cap_same_targets(a, b)) return 1;
++        if (b->is_clear) {
++            if (cap_no_picture(b)) continue;                 /* depth-only clear: passed over */
++            if (!a->is_clear && s_cap_pass_vp) continue;     /* colour clear: the next draw's viewport decides */
++            return 0;
++        }
++        return (s_cap_pass_vp && !a->is_clear && !cap_same_vp(a, b)) ? 1 : 0;
++    }
++    return 1;
++}
++/* 9204: at the start of a captured frame, the pictures "pass" asks for (4 bytes a pixel assumed). Past the budget
++ * (CAP_MAX_PEND pictures, CAP_MAX_PEND_BYTES) viewport changes stop counting for this frame, so it is not the late ops (a
++ * split screen's right view) that are left without a picture. One line per captured frame. */
++static void cap_pass_plan(u32 ndraws)
++{
++    for (int vp = 1; vp >= 0; vp--) {
++        s_cap_pass_vp = vp;
++        u32 pics = 0; u64 bytes = 0;
++        for (u32 i = 0; i < ndraws && i < MAX_DRAWS; i++) {
++            if (!cap_pass_end(i)) continue;
++            const D3D12DrawRecord* r = &s_d3d.draws[i];
++            const u32 w = r->rt_w ? r->rt_w : s_d3d.width, h = r->rt_h ? r->rt_h : s_d3d.height;
++            const u32 n = 1u + (r->rt_mrt[0] != 0) + (r->rt_mrt[1] != 0) + (r->rt_mrt[2] != 0);
++            pics += n; bytes += (u64)n * (u64)((w * 4u + 255u) & ~255u) * h;
++        }
++        const int over = pics > CAP_MAX_PEND || bytes > CAP_MAX_PEND_BYTES;
++        fprintf(stderr, "[RSXCAP] pass mode: %u pass-end pictures, %llu MB, %s viewport boundaries%s%c", pics,
++                (unsigned long long)(bytes >> 20), vp ? "with" : "without", over ? ": over the budget" : "", 10);
++        if (!over) return;
++    }
++}
+ static int cap_in_ops(u32 op)
+ {
+-    if (s_cap.ops_on && op >= s_cap.op_first && op <= s_cap.op_last) return 1;
++    if (s_cap.ops_on) {   /* 9204: the ranges and "pass" */
++        for (u32 i = 0; i < s_cap.nrng; i++) if (op >= s_cap.rng_first[i] && op <= s_cap.rng_last[i]) return 1;
++        if (s_cap.pass_on && cap_pass_end(op)) return 1;
++    }
+     return s_cap_cur_by_when && op >= s_cap_when_first && op <= s_cap_when_last;
+ }
+ static int cap_op_detail(u32 op) { return s_cap.full || cap_in_ops(op); }
+@@ -2755,6 +2835,7 @@ static void cap_frame_begin(u32 ndraws)
+         cap_when_ops_window(ndraws, s_cap.when_ops, &s_cap_when_first, &s_cap_when_last))
+         s_cap_cur_by_when = 1;
+     s_cap_cur_due = s_cap_cur_by_list || s_cap_cur_by_at || s_cap_cur_by_when;
++    if (s_cap_cur_due && s_cap.pass_on) cap_pass_plan(ndraws);   /* 9204 */
+ }
+ 
+ /* The frame was captured (called after rsx_capture_frame). */
+diff --git a/libs/video/tests/test_d3d12_cap_pass.c b/libs/video/tests/test_d3d12_cap_pass.c
+new file mode 100644
+index 0000000..5b82980
+--- /dev/null
++++ b/libs/video/tests/test_d3d12_cap_pass.c
+@@ -0,0 +1,116 @@
++/* 9204: RSX_CAP_OPS as a comma list (N, FIRST-LAST, "pass") and the pass-end rule, in the default D3D12 backend, no device.
++ *   1. "pass,700-760,5,bogus": pass on, ranges 700-760 and 5-5, one item ignored; 699 and 761 out, 700/760/5 in.
++ *   2. pass ends on a model frame: a clear and two draws into target A with one viewport (one pass, ends at the second draw);
++ *      the split-screen case: two draws into target B, left viewport then right viewport (two passes); a non-VP record between
++ *      two draws is skipped; a depth-only pass on depth surface Z (no picture: never an end), then colour into C with Z; the
++ *      frame's last op ends a pass; a non-VP op never does.
++ *   3. a single range "540-620" still works as before (op_first/op_last).
++ *   4. a colour clear between the left and the right view does not merge them; a depth-only clear at the end of a pass is passed
++ *      over (it gets no picture, so the draw before it ends the pass); a frame whose viewport boundaries would need more than
++ *      400 pictures falls back to target-only boundaries (cap_pass_plan).
++ * On a tree without 9204 the list is refused whole (one range only), so the range check fails on behaviour too.
++ * The pictures themselves are taken in render_frame (device): not covered here (not run). python3 tools/test_d3d12_cap_pass.py */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_d3d12_backend.c"
++
++u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
++static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); return 0; }
++unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
++u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
++int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
++void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
++u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory write"); }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 0; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
++                            else fprintf(stderr, "ok   %s\n", name); } while (0)
++
++static void rec(u32 i, int vp, int clear, u32 rt, u32 zeta, int nocolor, u32 vx, u32 vw)
++{
++    D3D12DrawRecord* d = &s_d3d.draws[i];
++    memset(d, 0, sizeof *d);
++    d->is_vp = vp; d->is_clear = clear; d->rt_off = rt; d->zeta_off = zeta; d->no_color = nocolor;
++    d->vp_x = vx; d->vp_y = 0; d->vp_w = vw; d->vp_h = 720;
++    if (clear) d->clear_mask = 0xF3u;   /* colour + depth/stencil */
++}
++
++int main(int argc, char** argv)
++{
++    const char* mode = argc > 1 ? argv[1] : "list";
++    if (!strcmp(mode, "single")) {
++        _putenv("RSX_CAP_OPS=540-620");
++        cap_cfg_init();
++        CHECK(s_cap.ops_on && s_cap.op_first == 540 && s_cap.op_last == 620 && cap_in_ops(540) && cap_in_ops(620)
++              && !cap_in_ops(539) && !cap_in_ops(621), "a single range works as before");
++        fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++        return failures ? 1 : 0;
++    }
++    _putenv("RSX_CAP_OPS=pass,700-760,5,bogus");
++    cap_cfg_init();
++#ifdef RSX_CAP_PASS_9204
++    CHECK(s_cap.ops_on && s_cap.pass_on && s_cap.nrng == 2, "pass on, two ranges, the bad item ignored");
++#else
++    CHECK(0, "9204 present (RSX_CAP_OPS lists and pass)");
++#endif
++    s_d3d.draw_count = 0;
++    CHECK(cap_in_ops(700) && cap_in_ops(760) && cap_in_ops(5) && !cap_in_ops(699) && !cap_in_ops(761) && !cap_in_ops(6),
++          "ranges: 700-760 and 5 in; 699, 761, 6 out");
++    /* model frame */
++    rec(0, 1, 1, 0xA0000, 0, 0, 0, 0);          /* clear A */
++    rec(1, 1, 0, 0xA0000, 0, 0, 0, 1280);       /* draw A */
++    rec(2, 1, 0, 0xA0000, 0, 0, 0, 1280);       /* draw A, same viewport: ends pass 1 */
++    rec(3, 1, 0, 0xB0000, 0, 0, 0, 640);        /* B left view */
++    rec(4, 0, 0, 0xC0000, 0, 0, 0, 640);        /* not a VP record: skipped */
++    rec(5, 1, 0, 0xB0000, 0, 0, 0, 640);        /* B left view: ends the left pass */
++    rec(6, 1, 0, 0xB0000, 0, 0, 640, 640);      /* B right view: ends the right pass */
++    rec(7, 1, 0, 0, 0xD0000, 1, 0, 1024);       /* depth-only on Z: ends */
++    rec(8, 1, 0, 0xC0000, 0xD0000, 0, 0, 1024); /* colour C with Z: last op, ends */
++    s_d3d.draw_count = 9;
++#ifdef RSX_CAP_PASS_9204
++    const int e[9] = { 0, 0, 1, 0, 0, 1, 1, 0, 1 };   /* op 7 is depth-only: no picture, never an end */
++    int ok = 1;
++    for (u32 i = 0; i < 9; i++) if (cap_pass_end(i) != e[i]) { ok = 0; fprintf(stderr, "     op %u: pass end %d, want %d\n", i, cap_pass_end(i), e[i]); }
++    CHECK(ok, "pass ends: a clear joins its pass; split views are two passes; non-VP records skipped and never an end; "
++              "a depth-only op gets no picture; colour after it is a new pass; the last op ends");
++    CHECK(cap_in_ops(2) && cap_in_ops(5) && cap_in_ops(6) && !cap_in_ops(1) && !cap_in_ops(3), "cap_in_ops picks the pass ends");
++
++    /* 4. split views with a colour clear between them; a depth-only clear ending a pass */
++    rec(0, 1, 0, 0xB0000, 0, 0, 0, 640);        /* left view */
++    rec(1, 1, 1, 0xB0000, 0, 0, 0, 0);          /* colour clear (of the right half, say) */
++    rec(2, 1, 0, 0xB0000, 0, 0, 640, 640);      /* right view */
++    rec(3, 1, 0, 0xB0000, 0, 0, 640, 640);      /* right view */
++    rec(4, 1, 1, 0xB0000, 0, 0, 0, 0); s_d3d.draws[4].clear_mask = 0x3u;   /* depth-only clear: no picture */
++    rec(5, 1, 0, 0xE0000, 0, 0, 0, 1280);       /* new target: last op */
++    s_d3d.draw_count = 6;
++    const int e2[6] = { 1, 0, 0, 1, 0, 1 };
++    int ok2 = 1;
++    for (u32 i = 0; i < 6; i++) if (cap_pass_end(i) != e2[i]) { ok2 = 0; fprintf(stderr, "     op %u: pass end %d, want %d\n", i, cap_pass_end(i), e2[i]); }
++    CHECK(ok2, "a colour clear between the views keeps them two passes; a depth-only clear is passed over, the draw before it ends the pass");
++
++    /* budget: 450 draws alternating two viewports on one target need 450 pictures with viewport boundaries */
++    for (u32 i = 0; i < 450; i++) rec(i, 1, 0, 0xB0000, 0, 0, (i & 1) ? 640 : 0, 640);
++    s_d3d.draw_count = 450;
++    s_d3d.width = 1280; s_d3d.height = 720;
++    cap_pass_plan(450);
++    int ends = 0; for (u32 i = 0; i < 450; i++) ends += cap_pass_end(i);
++    CHECK(s_cap_pass_vp == 0 && ends == 1, "over 400 pictures: this frame falls back to target-only boundaries (one picture)");
++    for (u32 i = 0; i < 40; i++) rec(i, 1, 0, 0xB0000, 0, 0, (i & 1) ? 640 : 0, 640);
++    s_d3d.draw_count = 40;
++    cap_pass_plan(40);
++    ends = 0; for (u32 i = 0; i < 40; i++) ends += cap_pass_end(i);
++    CHECK(s_cap_pass_vp == 1 && ends == 40, "within the budget the viewport boundaries stay (40 pictures)");
++#endif
++    fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++    return failures ? 1 : 0;
++}
+diff --git a/tools/test_d3d12_cap_pass.py b/tools/test_d3d12_cap_pass.py
+new file mode 100644
+index 0000000..e8ebf04
+--- /dev/null
++++ b/tools/test_d3d12_cap_pass.py
+@@ -0,0 +1,49 @@
++#!/usr/bin/env python3
++"""9204: RSX_CAP_OPS comma lists (N, FIRST-LAST, pass) and the pass-end rule of the D3D12 capture; no device (Windows).
++
++Builds libs/video/tests/test_d3d12_cap_pass.c (which includes rsx_d3d12_backend.c) with clang-cl and runs it: list, single. Skips off Windows."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_d3d12_cap_pass.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc or "clang" not in cc.lower():
++        print("SKIP: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 0
++    with tempfile.TemporaryDirectory(prefix="d3d12-cap-pass-") as tmp:
++        exe = Path(tmp) / "test_d3d12_cap_pass.exe"
++        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
++               "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
++               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
++               "user32.lib", "gdi32.lib", "ole32.lib"]
++        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        for args in (["list"], ["single"]):
++            run = subprocess.run([str(exe), *args], cwd=tmp, capture_output=True, text=True, timeout=120)
++            sys.stderr.write(run.stderr)
++            last = (run.stderr.strip().splitlines() or [""])[-1]
++            if run.returncode:
++                print("FAIL", args, last)
++                return 1
++            print("PASS cap pass", args, last)
++        return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+-- 
+2.54.0.windows.1
+

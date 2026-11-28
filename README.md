@@ -1,11 +1,18 @@
 <p align="center">
-  <img src="docs/readme/hero.svg" width="100%" alt="Does Warhawk run natively on PC yet? Getting there.">
+  <img src="docs/readme/hero.webp" width="100%" alt="Does Warhawk run natively on PC yet? Getting there.">
 </p>
 
 <p align="center">
   <b>Warhawk (PS3, 2007) as a native Windows x64 program</b>, built by static recompilation with
   <a href="https://github.com/sp00nznet/ps3recomp">ps3recomp</a>.<br>
   Fan-made · no emulator at play time · bring your own game
+</p>
+
+<p align="center">
+  <a href="CONTRIBUTING.md"><b>Help build it</b></a> ·
+  <a href="https://github.com/NoobyGains/warhawk-recomp/issues?q=is%3Aopen+label%3A%22good+first+issue%22">Good first issues</a> ·
+  <a href="https://github.com/NoobyGains/warhawk-recomp/issues?q=is%3Aopen+label%3A%22help+wanted%22">Help wanted</a> ·
+  <a href="https://github.com/NoobyGains/warhawk-recomp/discussions">Discussions</a>
 </p>
 
 ## Status
@@ -70,6 +77,23 @@ _Last updated 28 Nov 2026._
 ✅ proven · ◐ half (seen, but not yet in the full setting) · ⬜ not yet
 <!-- CHECKLISTS:END -->
 
+## Help wanted
+
+Every PS3 system is its own area, and each one needs hands. You can help without owning the game: reviewing patches, writing tests, improving the renderer or documentation. With the game, your test runs on hardware the project has never seen are gold: every run so far was on one RTX 5090.
+
+| System | What it needs now | Issues |
+|---|---|---|
+| Graphics (RSX → Direct3D 12) | Sky drawn as flat slabs, washed-out sky, flash frames after shader stalls, a smeared band in player 2's view | [`area: renderer`](https://github.com/NoobyGains/warhawk-recomp/issues?q=is%3Aopen+label%3A%22area%3A+renderer%22) |
+| Controllers | Two real controllers in split-screen; round stick dead zone | [`area: input`](https://github.com/NoobyGains/warhawk-recomp/issues?q=is%3Aopen+label%3A%22area%3A+input%22) |
+| Performance | Speed patches for SPU and PPU float code, measured in game | [`area: performance`](https://github.com/NoobyGains/warhawk-recomp/issues?q=is%3Aopen+label%3A%22area%3A+performance%22) |
+| PC shell | The one-script builder in this repository; window letterbox | [`area: pc-shell`](https://github.com/NoobyGains/warhawk-recomp/issues?q=is%3Aopen+label%3A%22area%3A+pc-shell%22) |
+| Test harness | Scripted match routes with pass/fail checks | [`area: harness`](https://github.com/NoobyGains/warhawk-recomp/issues?q=is%3Aopen+label%3A%22area%3A+harness%22) |
+| More maps and players | The other four maps, three- and four-player split-screen | [`rung 4`](https://github.com/NoobyGains/warhawk-recomp/issues?q=is%3Aopen+label%3A%22rung+4%22) |
+| Networking | LAN play between two PCs (stretch goal) | [`area: network`](https://github.com/NoobyGains/warhawk-recomp/issues?q=is%3Aopen+label%3A%22area%3A+network%22) |
+| SPU jobs, PPU code, audio, notes | See the full list of systems | [CONTRIBUTING.md](CONTRIBUTING.md#systems-and-where-to-start) |
+
+Start with [CONTRIBUTING.md](CONTRIBUTING.md): the rules that keep the project alive, how to set up, and how a change gets in.
+
 ## How the bar is scored
 
 One scale, fixed before the numbers, so it cannot drift to flatter the project.
@@ -94,7 +118,19 @@ The whole game program has also been decompiled with Ghidra and read: 22,217 fun
 
 This repository will never contain game code, assets, keys, firmware, decrypted programs or anything generated from them, and `.gitignore` blocks them all. The port is built on your own PC from a dump of your own copy.
 
-**In the repository today:** this page and the script that draws it. The port's tools, toolkit patches and notes follow after a review that keeps every byte of game material out.
+## What's in this repository
+
+| Folder | Contents |
+|---|---|
+| [`patches/`](patches/README.md) | The port's numbered changes to ps3recomp: the tested series that builds the current test build, plus finished patches waiting for a game run |
+| [`kb/`](kb/README.md) | The knowledge base: what each fix taught, the dead ends, and how the game works inside |
+| [`docs/`](docs/) | Build guide, status, roadmap and plans |
+| [`tools/`](tools/) | Build, lift, staging and analysis scripts, with their tests |
+| [`launcher/`](launcher/) | The play launcher |
+| [`re/data/`](re/data/) | Numbers only: build hashes and measurements |
+| [`PLAN.md`](PLAN.md), [`HANDOFF.md`](HANDOFF.md) | The project plan and the latest working notes |
+
+To build it yourself, start with [`patches/README.md`](patches/README.md) and the [local Windows build guide](docs/LOCAL-WINDOWS-BUILD.md).
 
 ## Built on
 

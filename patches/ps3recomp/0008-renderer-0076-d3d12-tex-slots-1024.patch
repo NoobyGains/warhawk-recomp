@@ -1,0 +1,350 @@
+From ab80c6b6fac31b0e43f7aa504886d677f0bf93f4 Mon Sep 17 00:00:00 2001
+From: integration <integration@local>
+Date: Sat, 28 Nov 2026 15:06:26 +0000
+Subject: [PATCH 08/15] renderer 0076-d3d12-tex-slots-1024
+
+---
+ libs/video/rsx_d3d12_backend.c          |  85 +++++++++++++--
+ libs/video/tests/test_d3d12_tex_slots.c | 135 ++++++++++++++++++++++++
+ tools/test_d3d12_tex_slots.py           |  48 +++++++++
+ 3 files changed, 262 insertions(+), 6 deletions(-)
+ create mode 100644 libs/video/tests/test_d3d12_tex_slots.c
+ create mode 100644 tools/test_d3d12_tex_slots.py
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 3994df8..6e10ebc 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -629,8 +629,12 @@ typedef struct {
+     u32 last_frame;     /* frame_count when last referenced: the slot least
+                          * recently used is the one given to a new texture */
+ } VPTexSlot;
+-/* Distinct textures uploadable per frame. */
+-#define VP_TEX_SLOTS 256
++/* Distinct textures uploadable per frame. 0076: 1024 (was 256). Run 175 (split, P2 spawn at game 237 s) bound more than 256
++ * distinct textures a frame from then on: about 47 binds a frame got a null view, both views lost the HUD and P2's soldier drew
++ * black. [TEXPEAK] logs the measured demand. A slot holds a texture resource (VRAM) only once a texture uses it; the slot index
++ * lives in an int (tex_bind_arg), and the per-draw SRV windows are separate (DRAW_SRV_BASE), so nothing else is sized by this. */
++#define VP_TEX_SLOTS 1024
++#define RSX_TEX_SLOTS_0076 1   /* the host test checks the 0076 helpers only when they exist */
+ /* Guest texture uploads are staged in one persistently mapped upload buffer,
+  * a part per frame in flight, reset when that frame's command allocator is
+  * (the GPU has finished its copies by then). A committed upload buffer per
+@@ -5567,6 +5571,67 @@ static DXGI_FORMAT vp_tex_dxgi(u32 fmt)
+ /* depth > 1: a volume texture of that many slices (level 0 only, like every other upload here): created as a Texture3D and
+  * every slice decoded (rsx_texture_decode_slice_3d: Morton-3D, linear or VTC) into the upload buffer, `pitch * rows` bytes
+  * apart, then copied in one go. */
++/* 0076: where each texture was found last time (slot + 1, 0 = none), by a hash of its identity. With 1024 slots a scan of every
++ * slot for every bind costs about four times what 256 did, at 1166 draws a frame. A memo entry is only a hint: its slot is
++ * checked like any other, so a slot since reused for another texture is simply not a match and the scan runs as before. */
++#define TEX_MEMO 2048
++static int s_tex_memo[TEX_MEMO];
++static u32 tex_memo_hash(u32 key, u32 w, u32 h, u32 fmt, int cube, u32 pitch, u32 depth)
++{
++    u32 x = key * 0x9E3779B1u;
++    x ^= ((w << 16) | (h & 0xFFFFu)) * 0x85EBCA6Bu;
++    x ^= (fmt | ((u32)cube << 8) | (depth << 9)) * 0xC2B2AE35u;
++    x ^= pitch * 0x27D4EB2Fu;
++    x ^= x >> 15; x *= 0x2C1B3C6Du; x ^= x >> 12;
++    return x & (TEX_MEMO - 1);
++}
++static int tex_slot_is(const VPTexSlot* c, u32 key, u32 w, u32 h, u32 fmt, int cube, u32 pitch, u32 depth)
++{
++    return c->res && c->key == key && c->w == w && c->h == h && c->fmt == fmt && c->cube == cube && c->pitch == pitch &&
++           c->depth == depth;
++}
++/* 0076: one batch's demand: binds refused for want of a slot, and the distinct textures among them (first 64). */
++static u32 s_texslot_batch_drops, s_tex_drop_nkeys, s_tex_drop_keys[64];
++static u32 s_texpeak_max, s_texpeak_drops_at_max, s_texpeak_batches;
++static void tex_drop_note(u32 key, u32 w, u32 h)
++{
++    s_texslot_batch_drops++;
++    const u32 id = key ^ (w << 20) ^ (h << 8);
++    for (u32 i = 0; i < s_tex_drop_nkeys; i++) if (s_tex_drop_keys[i] == id) return;
++    if (s_tex_drop_nkeys < 64u) s_tex_drop_keys[s_tex_drop_nkeys++] = id;
++}
++/* 0076: start of a batch's texture pass, after the GPU wait and before any upload. The batch before's demand goes into [TEXPEAK]:
++ * every 600 batches the peak of distinct textures one batch bound (plus those it refused), and at once (first 8) for a batch that
++ * refused binds. The per-slot upload buffers of slots the batch before did not use are released: their copies finished with an
++ * earlier batch, and kept one per slot they could hold gigabytes of upload heap (system memory) with 1024 slots. Then every slot
++ * is unused again. */
++static void tex_slots_batch_begin(void)
++{
++    u32 used = 0;
++    for (int i = 0; i < VP_TEX_SLOTS; i++) {
++        VPTexSlot* t = &s_d3d.vp_tex[i];
++        if (t->used) used++;
++        else if (t->up) { t->up->lpVtbl->Release(t->up); t->up = NULL; }
++        t->used = 0;
++    }
++    const u32 demand = used + s_tex_drop_nkeys;
++    if (s_texslot_batch_drops) {
++        static u32 said;
++        if (said < 8u) {
++            said++;
++            fprintf(stderr, "[TEXPEAK] batch before frame %llu: %u textures bound, %u%s more refused (%u binds got a null view): over the %d slots%c",
++                    (unsigned long long)s_d3d.frame_count, used, s_tex_drop_nkeys, s_tex_drop_nkeys >= 64u ? "+" : "",
++                    s_texslot_batch_drops, VP_TEX_SLOTS, 10);
++        }
++    }
++    if (demand > s_texpeak_max) { s_texpeak_max = demand; s_texpeak_drops_at_max = s_texslot_batch_drops; }
++    if (++s_texpeak_batches >= 600u) {
++        fprintf(stderr, "[TEXPEAK] last 600 batches: peak %u distinct textures in one batch, of %d slots%s%c", s_texpeak_max,
++                VP_TEX_SLOTS, s_texpeak_drops_at_max ? " (binds were refused)" : "", 10);
++        s_texpeak_batches = 0; s_texpeak_max = 0; s_texpeak_drops_at_max = 0;
++    }
++    s_texslot_batch_drops = 0; s_tex_drop_nkeys = 0;
++}
+ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips, u32 pitch_arg, u32 depth)
+ {
+     if (cube || depth < 1) depth = 1;
+@@ -5615,10 +5680,15 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+      * here was a GCC/Clang extension MSVC rejects.) */
+     #define TEX_CSUM(base, nbytes) tex_csum((base), (nbytes))
+     int slot = -1, freeslot = -1;
+-    for (int i = 0; i < VP_TEX_SLOTS; i++) {
++    const u32 mh = tex_memo_hash(key_off, w, h, fmt, cube, pitch_arg, depth);   /* 0076 */
++    int memo = s_tex_memo[mh] - 1;
++    if (memo < 0 || memo >= VP_TEX_SLOTS || !tex_slot_is(&s_d3d.vp_tex[memo], key_off, w, h, fmt, cube, pitch_arg, depth))
++        memo = -1;
++    for (int n = memo >= 0 ? -1 : 0; n < VP_TEX_SLOTS; n++) {
++        const int i = n < 0 ? memo : n;   /* 0076: the memo's slot first; it matches, so the branch below returns or breaks */
+         VPTexSlot* c = &s_d3d.vp_tex[i];
+-        if (c->res && c->key == key_off && c->w == w && c->h == h && c->fmt == fmt
+-            && c->cube == cube && c->pitch == pitch_arg && c->depth == depth) {
++        if (tex_slot_is(c, key_off, w, h, fmt, cube, pitch_arg, depth)) {
++            s_tex_memo[mh] = i + 1;   /* 0076 */
+             c->last_frame = s_d3d.frame_count;
+             if (c->used) return i;                /* already bound this frame */
+             { static int nocache = -1;            /* TEX_NOCACHE=1: always re-upload */
+@@ -5633,6 +5703,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+             if (cs == c->csum) { c->used = 1; return i; }
+             slot = i; break;                      /* stale: fall through and redo */
+         }
++        if (n < 0) continue;   /* 0076: (not reached: the memo's slot matched) */
+         /* A new texture takes an empty slot, else the one used least
+          * recently. Taking the first slot not used this frame evicted
+          * textures the next frame needed again. */
+@@ -5697,6 +5768,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+     if (slot < 0 && freeslot < 0) {      /* out of slots this frame */
+         /* 0067: log the drop (the draw samples a null view: a textured HUD element or surface disappears). */
+         static u32 s_texslot_drops;
++        tex_drop_note(key_off, w, h);   /* 0076: [TEXPEAK] */
+         if (++s_texslot_drops <= 16u || (s_texslot_drops % 1000u) == 0)
+             fprintf(stderr, "[TEXSLOT] drop #%u: all %d texture slots are bound this frame; texture 0x%08X %ux%u fmt 0x%02X gets a null view%c",
+                     s_texslot_drops, VP_TEX_SLOTS, off, w, h, fmt, 10);
+@@ -6182,6 +6254,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
+ 
+     t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt;
+     t->cube = cube; t->depth = depth; t->used = 1;
++    s_tex_memo[mh] = slot + 1;   /* 0076 */
+     { u32 nb = depth > 1 ? tl.face_bytes * depth : (dxt ? (blkrow * blkrows) : (w * h * bpp));
+       t->csum = TEX_CSUM(vm_base + off, nb); }
+     #undef TEX_CSUM
+@@ -7967,7 +8040,7 @@ static void render_frame_body(void)
+      * pass gets that capture) tests "the guest buffer was never written", which is always true for a renderer that keeps its
+      * targets on the GPU: it can replace a real render target. One line per frame in which it fires (see after the loop). */
+     u32 sv_n = 0, sv_unit = 0, sv_fp = 0, sv_w = 0, sv_h = 0, sv_op = 0, sv_raw = 0; int sv_rt = -1;
+-    for (int _i = 0; _i < VP_TEX_SLOTS; _i++) s_d3d.vp_tex[_i].used = 0;
++    tex_slots_batch_begin();   /* 0076: [TEXPEAK], idle per-slot upload buffers released, every slot unused again */
+     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
+         D3D12DrawRecord* dr = &s_d3d.draws[_d];
+         if (!dr->is_vp || dr->is_clear) continue;
+diff --git a/libs/video/tests/test_d3d12_tex_slots.c b/libs/video/tests/test_d3d12_tex_slots.c
+new file mode 100644
+index 0000000..86865ac
+--- /dev/null
++++ b/libs/video/tests/test_d3d12_tex_slots.c
+@@ -0,0 +1,135 @@
++/* 0076: per-frame texture slots in the default D3D12 backend, no device (cached textures whose bytes did not change are served
++ * without an upload, which is what this exercises).
++ *   1. 300 distinct textures bound in one batch all get a slot (run 175 bound more than 256: the 257th and later got a null view,
++ *      the HUD vanished and P2's soldier drew black). On a tree without 0076 the 257th returns -1: builds and FAILS.
++ *   2. The same texture again is the same slot; 100,000 more binds of the 300 (timing printed: the memo keeps the lookup O(1)).
++ *   3. A slot reused for another texture is not served from a stale memo entry: with every slot bound, the old texture gets -1.
++ *   4. tex_slots_batch_begin: "[TEXPEAK] batch ..." for a batch that refused binds; idle slots' upload buffers released, used
++ *      slots' kept; every slot unused again; after 600 batches a "[TEXPEAK] last 600 batches: peak N" line.
++ * python3 tools/test_d3d12_tex_slots.py */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_d3d12_backend.c"
++#include <io.h>
++
++u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
++static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); return 0; }
++unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
++u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
++int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
++void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
++u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory write"); }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 0; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
++                            else fprintf(stderr, "ok   %s\n", name); } while (0)
++
++static char* capture_stderr(void (*fn)(void))
++{
++    char path[] = "texslots_stderr.txt";
++    fflush(stderr);
++    const int saved = _dup(2);
++    FILE* f = fopen(path, "wb+");
++    if (!f || saved < 0) { fprintf(stderr, "FAIL fixture: cannot redirect stderr\n"); exit(1); }
++    _dup2(_fileno(f), 2);
++    fn();
++    fflush(stderr);
++    _dup2(saved, 2); _close(saved);
++    fseek(f, 0, SEEK_END); const long n = ftell(f); fseek(f, 0, SEEK_SET);
++    char* out = (char*)calloc(1, (size_t)n + 1);
++    if (out && n > 0) fread(out, 1, (size_t)n, f);
++    fclose(f); remove(path);
++    return out ? out : (char*)calloc(1, 1);
++}
++
++/* A cached 32x32 A8R8G8B8 (linear) texture: its bytes are zeros, so the checksum the backend computes is tex_csum of zeros. */
++#define TFMT (0x85u | 0x20u)
++static u32 tex_off(int i) { return 0x01000000u + (u32)i * 0x2000u; }
++static uintptr_t s_fake = 0x40000;
++static void cache_texture(int slot, u32 off)
++{
++    VPTexSlot* t = &s_d3d.vp_tex[slot];
++    memset(t, 0, sizeof *t);
++    t->res = (ID3D12Resource*)(s_fake += 0x100);
++    t->key = t->off = off; t->w = t->h = 32; t->fmt = TFMT; t->depth = 1; t->pitch = 0;
++    t->csum = tex_csum(vm_base + off, 32u * 32u * 4u);
++    t->last_frame = 1;
++}
++static int bind(u32 off) { return vp_upload_tex_slot(off, 32, 32, TFMT, 0, 1, 0, 1); }
++
++static int s_released;
++static ULONG STDMETHODCALLTYPE fake_release(ID3D12Resource* r) { (void)r; s_released++; return 0; }
++static ID3D12ResourceVtbl s_fake_vt;
++static struct { ID3D12ResourceVtbl* lpVtbl; } s_up_a, s_up_b;
++static int s_ret;
++static void stale(void) { s_ret = bind(tex_off(5)); }
++#ifdef RSX_TEX_SLOTS_0076
++static void batch(void) { tex_slots_batch_begin(); }
++static void batches600(void) { for (int i = 0; i < 600; i++) tex_slots_batch_begin(); }
++#endif
++
++int main(void)
++{
++    vm_base = (u8*)calloc(1, 64u << 20);
++    s_d3d.srv_heap = (ID3D12DescriptorHeap*)(s_fake += 0x100);
++    s_d3d.frame_count = 9;
++    const int N = 300;
++    const int have = N < VP_TEX_SLOTS ? N : VP_TEX_SLOTS;
++    for (int i = 0; i < have; i++) cache_texture(i, tex_off(i));
++    int got = 0, distinct = 1; int seen[300];
++    for (int i = 0; i < N; i++) {
++        seen[i] = bind(tex_off(i));
++        if (seen[i] >= 0) got++;
++        for (int k = 0; k < i && seen[i] >= 0; k++) if (seen[k] == seen[i]) distinct = 0;
++    }
++    fprintf(stderr, "     %d of %d distinct textures got a slot (%d slots)\n", got, N, VP_TEX_SLOTS);
++    CHECK(got == N && distinct, "300 distinct textures bound in one batch all get their own slot");
++    CHECK(bind(tex_off(7)) == seen[7], "the same texture again is the same slot");
++    const double t0 = cmp_now_ms();
++    int same = 1;
++    for (int r = 0; r < 100000; r++) { const int i = (r * 7919) % N; if (bind(tex_off(i)) != seen[i]) same = 0; }
++    const double ms = cmp_now_ms() - t0;
++    fprintf(stderr, "     100,000 binds of the 300: %.1f ms (%.0f ns a bind)\n", ms, ms * 1e6 / 100000.0);
++    CHECK(same, "100,000 more binds: each texture keeps its slot");
++
++#ifdef RSX_TEX_SLOTS_0076
++    /* 3: every other slot bound this batch; texture 5's slot is reused for another texture */
++    for (int i = N; i < VP_TEX_SLOTS; i++) { cache_texture(i, 0x03000000u + (u32)i * 0x2000u); s_d3d.vp_tex[i].used = 1; }
++    s_d3d.vp_tex[seen[5]].key = s_d3d.vp_tex[seen[5]].off = 0x02F00000u;
++    char* out = capture_stderr(stale);
++    CHECK(s_ret == -1 && strstr(out, "[TEXSLOT] drop"), "a slot reused for another texture is not served from the memo: -1, dropped");
++    free(out);
++    /* 4 */
++    s_fake_vt.Release = fake_release;
++    s_up_a.lpVtbl = &s_fake_vt; s_up_b.lpVtbl = &s_fake_vt;
++    s_d3d.vp_tex[0].up = (ID3D12Resource*)&s_up_a; s_d3d.vp_tex[0].used = 1;    /* used by the batch: kept */
++    s_d3d.vp_tex[seen[5]].up = (ID3D12Resource*)&s_up_b; s_d3d.vp_tex[seen[5]].used = 0;   /* idle: released */
++    out = capture_stderr(batch);
++    int any_used = 0; for (int i = 0; i < VP_TEX_SLOTS; i++) any_used |= s_d3d.vp_tex[i].used;
++    CHECK(strstr(out, "[TEXPEAK] batch before frame 9:") && strstr(out, "1 more refused (1 binds got a null view)"),
++          "a batch that refused binds logs [TEXPEAK] at once with the counts");
++    CHECK(s_released == 1 && !s_d3d.vp_tex[seen[5]].up && s_d3d.vp_tex[0].up == (ID3D12Resource*)&s_up_a,
++          "the idle slot's upload buffer is released, the used slot's kept");
++    CHECK(!any_used, "every slot unused again");
++    free(out);
++    out = capture_stderr(batches600);
++    CHECK(strstr(out, "[TEXPEAK] last 600 batches: peak") != NULL, "600 batches later: the peak line");
++    free(out);
++    s_d3d.vp_tex[0].up = NULL;
++#else
++    CHECK(0, "0076 present (tex_slots_batch_begin, [TEXPEAK])");
++#endif
++    s_d3d.srv_heap = NULL; memset(s_d3d.vp_tex, 0, sizeof s_d3d.vp_tex);
++    fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++    return failures ? 1 : 0;
++}
+diff --git a/tools/test_d3d12_tex_slots.py b/tools/test_d3d12_tex_slots.py
+new file mode 100644
+index 0000000..1db8eae
+--- /dev/null
++++ b/tools/test_d3d12_tex_slots.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python3
++"""0076: per-frame texture slots (1024), the slot-lookup memo, [TEXPEAK], idle upload buffers released; no device (Windows).
++
++Builds libs/video/tests/test_d3d12_tex_slots.c (which includes rsx_d3d12_backend.c) with clang-cl and runs it. Skips off Windows."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_d3d12_tex_slots.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc or "clang" not in cc.lower():
++        print("SKIP: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 0
++    with tempfile.TemporaryDirectory(prefix="d3d12-texslots-drop-") as tmp:
++        exe = Path(tmp) / "test_d3d12_tex_slots.exe"
++        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
++               "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
++               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
++               "user32.lib", "gdi32.lib", "ole32.lib"]
++        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        run = subprocess.run([str(exe)], cwd=tmp, capture_output=True, text=True, timeout=120)
++        sys.stderr.write(run.stderr)
++        last = (run.stderr.strip().splitlines() or [""])[-1]
++        if run.returncode:
++            print("FAIL", last)
++            return 1
++        print("PASS texture slots", last)
++        return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+-- 
+2.54.0.windows.1
+

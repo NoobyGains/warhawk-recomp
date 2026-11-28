@@ -1,0 +1,67 @@
+spu-perf 0105: project options PORT_SPU_FLOAT_RZ (default OFF) and PORT_SPU_FLOAT_RZ_CHECK for toolkit 0104
+
+Tree: PROJECT, APPLY AFTER 0100 (with or without 0103). git apply --check OK on today's project + 0100, and +0103.
+Status: NOT RUN in the game. OFF: SPU command lines identical to 0100.
+Fix: PORT_SPU_FLOAT_RZ=ON (with PORT_SPU_AVX2=ON) adds SPU_FLOAT_RZ_FORCE=1 and /clang:-frounding-math (-frounding
+  -math for GCC/clang) to the 31 SPU sources; with PORT_PPU_FMA=ON (0103) also -mfma (main.cpp's FMA check is then
+  present). -frounding-math stops the compiler folding a constant float op at round-to-nearest (cost on the RZ path:
+  0.409 vs 0.401, evidence\0104-xbench-rzforce-roundingmath-vs-0100.txt). PORT_SPU_FLOAT_RZ_CHECK=ON adds
+  SPU_FLOAT_RZ_CHECK=1: every native result checked against the reference, [spu-rz-check] lines on stderr/log.
+Check: tools\check_spu_flags.py <build> PASS (verified on cfg-rz: DEFINES -DSPU_FLOAT_RZ_FORCE=1, FLAGS ... -mavx2
+  /clang:-ffp-contract=off -Werror=unknown-argument /clang:-frounding-math -mfma); 31 SPU TUs + spu_channels.c +
+  spu_interp.c + main.cpp compile; a FORCE object has vaddps/vmulps and a .CRT$XCU constructor.
+Suggested runs for integration: (1) PORT_SPU_FLOAT_RZ=ON PORT_SPU_FLOAT_RZ_CHECK=ON once (slow) through the split
+  route: expect "[spu-rz-check] N vector ops checked, 0 lanes differ" and no MISMATCH line; (2) CHECK OFF for the
+  fps / ms-per-frame measurement. A/B = SPU TUs only (~1 min rebuild).
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index afb60dc..70c42f7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -211,6 +211,22 @@ add_executable(${PROJECT_NAME}
+ #                          run with a message, instead of faulting in the
+ #                          first SPU job.
+ option(PORT_SPU_AVX2 "Compile the lifted SPU images with AVX2 (x86-64; the CPU is checked at start-up)" ON)
++#   PORT_SPU_FLOAT_RZ (spu-perf 0105, needs toolkit 0104 and PORT_SPU_AVX2,
++#                          default OFF) -- the single-precision family in
++#                          its native form: SPU code runs with MXCSR at round
++#                          toward zero, flush-to-zero and denormals-are-zero
++#                          (set and restored by spu_run_with_halt), so one
++#                          addps/mulps/vfmadd plus a range check is the SPU's
++#                          truncating result; lanes outside the plain range
++#                          still take the exact per-lane path. -frounding-math
++#                          keeps the compiler from folding a constant float op
++#                          at round-to-nearest. PORT_SPU_FLOAT_RZ_CHECK adds a
++#                          per-op comparison with the integer reference (slow;
++#                          prints [spu-rz-check] lines) to validate a title.
++#                          With PORT_PPU_FMA=ON (0103) these sources also get
++#                          -mfma: fma/fms/fnms become one truncating vfmadd.
++option(PORT_SPU_FLOAT_RZ "Lifted SPU single precision natively in MXCSR round-toward-zero mode (needs PORT_SPU_AVX2)" OFF)
++option(PORT_SPU_FLOAT_RZ_CHECK "With PORT_SPU_FLOAT_RZ: check every native result against the reference (slow)" OFF)
+ if(SPU_SOURCES)
+     set_source_files_properties(${SPU_SOURCES} PROPERTIES
+         INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
+@@ -229,6 +245,23 @@ if(SPU_SOURCES)
+             # rebuild all of them for nothing.
+             set_property(SOURCE main.cpp APPEND PROPERTY COMPILE_DEFINITIONS PORT_SPU_AVX2=1)
+             message(STATUS "Lifted SPU:      AVX2 helpers (PORT_SPU_AVX2=ON)")
++            if(PORT_SPU_FLOAT_RZ)
++                set_property(SOURCE ${SPU_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS SPU_FLOAT_RZ_FORCE=1)
++                if(CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
++                    list(APPEND PORT_SPU_COMPILE_OPTIONS "/clang:-frounding-math")
++                else()
++                    list(APPEND PORT_SPU_COMPILE_OPTIONS "-frounding-math")
++                endif()
++                if(PORT_SPU_FLOAT_RZ_CHECK)
++                    set_property(SOURCE ${SPU_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS SPU_FLOAT_RZ_CHECK=1)
++                endif()
++                # With PORT_PPU_FMA (0103) the start-up check covers FMA, so fma/fms/fnms can be one truncating
++                # vfmadd here too (contraction is already off on these sources).
++                if(PORT_PPU_FMA)
++                    list(APPEND PORT_SPU_COMPILE_OPTIONS "-mfma")
++                endif()
++                message(STATUS "Lifted SPU:      native single precision, round-toward-zero MXCSR (PORT_SPU_FLOAT_RZ=ON)")
++            endif()
+         endif()
+         set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "${PORT_SPU_COMPILE_OPTIONS}")
+     endif()

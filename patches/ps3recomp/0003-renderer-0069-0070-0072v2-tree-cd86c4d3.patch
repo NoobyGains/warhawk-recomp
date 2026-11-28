@@ -1,0 +1,848 @@
+From bece3168392471fa0c58510274a90c6a04f109ee Mon Sep 17 00:00:00 2001
+From: integration <integration@local>
+Date: Sat, 28 Nov 2026 13:35:12 +0000
+Subject: [PATCH 03/15] renderer 0069 0070 0072v2 (tree cd86c4d3)
+
+---
+ libs/video/rsx_d3d12_backend.c            | 142 +++++++++++++++++++---
+ libs/video/tests/test_d3d12_compile_log.c |   2 +-
+ libs/video/tests/test_d3d12_depth_pool.c  | 113 +++++++++++++++++
+ libs/video/tests/test_d3d12_drop_logs.c   |   8 +-
+ libs/video/tests/test_d3d12_fp_fallback.c |  91 ++++++++++++++
+ libs/video/tests/test_d3d12_shader_opt.c  | 110 +++++++++++++++++
+ tools/test_d3d12_depth_pool.py            |  48 ++++++++
+ tools/test_d3d12_fp_fallback.py           |  49 ++++++++
+ tools/test_d3d12_shader_opt.py            |  50 ++++++++
+ 9 files changed, 591 insertions(+), 22 deletions(-)
+ create mode 100644 libs/video/tests/test_d3d12_depth_pool.c
+ create mode 100644 libs/video/tests/test_d3d12_fp_fallback.c
+ create mode 100644 libs/video/tests/test_d3d12_shader_opt.c
+ create mode 100644 tools/test_d3d12_depth_pool.py
+ create mode 100644 tools/test_d3d12_fp_fallback.py
+ create mode 100644 tools/test_d3d12_shader_opt.py
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index b1f2beb..d460508 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -595,12 +595,17 @@ typedef struct {
+     u32                   conv_gen;    /* gen its colour copy was made from */
+     u64                   last_frame;  /* frame_count of the last pass that bound it */
+ } OffDS;
+-#define MAX_OFF_DS   6
++/* 0069: 32 depth slots (was 6). Candidate run 164 (Training) had the 6-slot pool full every frame: the main scene depth
++ * 0x0B300000 1280x720 never got a slot and its passes drew against the shared depth buffer, and a shadow cascade read as a depth
++ * texture got a null view. A slot holds a resource only once a surface uses it. [DSPEAK] logs the measured demand. */
++#define MAX_OFF_DS   32
++#define RSX_DS_POOL_0069 1   /* the host test checks the 0069 helpers only when they exist */
+ #define RT_SRV_BASE  5   /* SRV heap slots 5..132 hold offscreen-RT SRVs */
+-#define DS_SRV_BASE  135 /* SRV heap slots 135..146 hold depth + stencil SRVs (2 per OffDS) */
++#define DS_SRV_BASE  135 /* SRV heap slots 135..198 hold depth + stencil SRVs (2 per OffDS) */
+ /* Per-draw SRV windows: each VP draw gets 16 consecutive descriptors (t0-t15)
+  * so multi-unit fragment programs see all their textures. */
+ #define DRAW_SRV_BASE 256
++typedef char off_ds_srv_range_fits[(DS_SRV_BASE + MAX_OFF_DS * 2 <= DRAW_SRV_BASE) ? 1 : -1];   /* 0069 */
+ #define DRAW_SRV_STRIDE 16
+ #define SRV_HEAP_SIZE (DRAW_SRV_BASE + MAX_DRAWS * DRAW_SRV_STRIDE)
+ 
+@@ -3546,8 +3551,8 @@ static void compile_note(const char* kind, u32 prog, double t0_ms)
+     if (min_ms < 0 || ms < (double)min_ms || s_cmp_logged >= 400) return;
+     s_cmp_logged++;
+     extern unsigned long long ps3_ms_now(void);
+-    fprintf(stderr, "[COMPILE] %s prog 0x%08X %.1f ms t=%llu (#%u, %.0f ms in all)%c", kind, prog, ms, ps3_ms_now(), s_cmp_n,
+-            s_cmp_total_ms, 10);
++    fprintf(stderr, "[COMPILE] %s prog 0x%08X %.1f ms frame %llu t=%llu (#%u, %.0f ms in all)%c", kind, prog, ms,
++            (unsigned long long)s_d3d.frame_count, ps3_ms_now(), s_cmp_n, s_cmp_total_ms, 10);   /* 0072: the frame number */
+ }
+ /* 0065: compiled guest shaders on disk (D3D12_SHADER_CACHE=<file>; unset or "0": off, nothing changes). The decompiled HLSL of
+  * a guest vertex or fragment program is compiled with D3DCompile on the frame's thread the first time a draw needs it (9203 logs
+@@ -3660,7 +3665,27 @@ static void shc_close(void)
+     free(s_shc); s_shc = NULL; s_shc_cap = s_shc_n = 0; s_shc_on = -1;
+     ReleaseSRWLockExclusive(&s_shc_lock);
+ }
+-/* D3DCompile (entry "main", flags 0 as before) for a guest program, through the cache. */
++/* 0072: D3D12_SHADER_OPT=0|1|2|3|skip, the D3DCompile optimisation level of the guest programs (default 1 = D3DCompile's own:
++ * flags 0, as before). A lower level compiles faster (PR #555 on God of War HD: 95-460 ms with skip against 400-800 ms) and
++ * may run slower on the GPU. Read once. */
++#define RSX_SHADER_OPT_0072 1   /* the host test checks guest_compile_flags only when it exists */
++static UINT guest_compile_flags(void)
++{
++    static int v = -2;
++    if (v == -2) {
++        const char* e = getenv("D3D12_SHADER_OPT");
++        /* exactly "skip" or one digit 0-3; anything else (unset, empty, "fast", "7") is level 1 */
++        v = (e && !strcmp(e, "skip")) ? -1 : (e && e[0] >= '0' && e[0] <= '3' && !e[1]) ? e[0] - '0' : 1;
++    }
++    switch (v) {
++    case -1: return D3DCOMPILE_SKIP_OPTIMIZATION;
++    case 0:  return D3DCOMPILE_OPTIMIZATION_LEVEL0;
++    case 2:  return D3DCOMPILE_OPTIMIZATION_LEVEL2;
++    case 3:  return D3DCOMPILE_OPTIMIZATION_LEVEL3;
++    default: return 0;   /* D3DCOMPILE_OPTIMIZATION_LEVEL1 is 0 */
++    }
++}
++/* D3DCompile (entry "main", flags from guest_compile_flags) for a guest program, through the cache. */
+ static HRESULT guest_compile(const char* src, size_t len, const char* name, const char* target, ID3DBlob** out, ID3DBlob** err)
+ {
+     *out = NULL; if (err) *err = NULL;
+@@ -3670,6 +3695,8 @@ static HRESULT guest_compile(const char* src, size_t len, const char* name, cons
+     if (s_shc_on < 0) shc_open();
+     if (s_shc_on) {
+         shc_keys(src, len, target, &k1, &k2);
++        { const UINT fl = guest_compile_flags();   /* 0072: a non-default level is a different program; level 1 keys unchanged */
++          if (fl) { k1 = (k1 ^ fl) * 1099511628211ull; k2 = (k2 ^ ((u64)fl << 17)) * 0xFF51AFD7ED558CCDull; } }
+         ShcEntry* e = s_shc_cap ? shc_slot(k1, k2, (u32)len) : NULL;
+         if (e && e->blob) {
+             e->blob->lpVtbl->AddRef(e->blob);
+@@ -3680,7 +3707,7 @@ static HRESULT guest_compile(const char* src, size_t len, const char* name, cons
+         }
+     }
+     ReleaseSRWLockExclusive(&s_shc_lock);
+-    const HRESULT hr = D3DCompile(src, len, name, NULL, NULL, "main", target, 0, 0, out, err);
++    const HRESULT hr = D3DCompile(src, len, name, NULL, NULL, "main", target, guest_compile_flags(), 0, out, err);   /* 0072 */
+     AcquireSRWLockExclusive(&s_shc_lock);
+     s_shc_compiled++;
+     if (s_shc_on && SUCCEEDED(hr) && *out) {
+@@ -4414,6 +4441,29 @@ static int fp_dbg_first(u32 hash)
+     return 1;
+ }
+ 
++/* 0070: why vp_get_fp_pso returned NULL (the replay then draws with the fallback colour or atlas pixel shader: flat vertex
++ * colour, no textures). [FPFALLBACK] names each such draw with a guest program (first 16, then every 1000th); RSX_FP_FALLBACK=skip
++ * skips it instead of drawing it wrong. A draw with no guest program (fp 0) keeps the fallback (depth-only and plain passes). */
++enum { FPNULL_NONE = 0, FPNULL_NO_FP, FPNULL_FP_OFF, FPNULL_NO_VS, FPNULL_UNRESOLVED, FPNULL_DECOMPILE, FPNULL_COMPILE, FPNULL_PSO };
++static int s_fp_null_reason;
++static const char* const s_fp_null_names[] = { "none", "no fragment program", "FP_OFF set", "no vertex shader for the draw",
++    "program address does not resolve", "decompile failed", "D3DCompile failed", "pipeline creation failed" };
++static u32 s_fpfallback_n;
++static int fp_fallback_skip(void)
++{
++    static int v = -1;
++    if (v < 0) { const char* e = getenv("RSX_FP_FALLBACK"); v = (e && !strcmp(e, "skip")) ? 1 : 0; }
++    return v;
++}
++static void fp_fallback_note(u32 d, u32 fp, int reason, int skipped, int color)
++{
++    ++s_fpfallback_n;
++    if (s_fpfallback_n > 16u && (s_fpfallback_n % 1000u) != 0) return;
++    if (reason < 0 || reason > FPNULL_PSO) reason = FPNULL_NONE;
++    fprintf(stderr, "[FPFALLBACK] #%u draw %u fp 0x%08X (%s): %s%c", s_fpfallback_n, d, fp, s_fp_null_names[reason],
++            skipped ? "skipped (RSX_FP_FALLBACK=skip)" : (color ? "drawn with the fallback colour PS (vertex colour, no texture)"
++                                                                : "drawn with the fallback atlas PS (texture 0, alpha cut)"), 10);
++}
+ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
+                                           DXGI_FORMAT rtfmt, u32 ctrl, u32 cmask, u32 cull,
+                                           u32 cube_mask, u32 vol_mask, u32 unnorm_mask, const u32 unnorm_dim[16][3], u64 zs,
+@@ -4436,21 +4486,22 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+     if (rtfmt == 0) rtfmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+     extern uint8_t* vm_base;
+     extern u32 cellGcmResolveOffset(u32);
+-    if (!fp_addr || !vm_base) return NULL;
+-    { static int _off=-1; if(_off<0)_off=getenv("FP_OFF")?1:0; if(_off) return NULL; }
++    s_fp_null_reason = FPNULL_NONE;   /* 0070 */
++    if (!fp_addr || !vm_base) { s_fp_null_reason = FPNULL_NO_FP; return NULL; }
++    { static int _off=-1; if(_off<0)_off=getenv("FP_OFF")?1:0; if(_off) { s_fp_null_reason = FPNULL_FP_OFF; return NULL; } }
+     /* Resolve the VS: the draw's cached per-VP blob, else the primary. */
+     ID3DBlob* vsb = NULL; u32 vs_hash = 0;
+     if (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) {
+         vsb = s_d3d.vp_vs[vs_idx].vs; vs_hash = s_d3d.vp_vs[vs_idx].hash;
+     }
+     if (!vsb) { vsb = s_d3d.vp_vs_blob; vs_idx = -1; }
+-    if (!vsb) return NULL;
++    if (!vsb) { s_fp_null_reason = FPNULL_NO_VS; return NULL; }   /* 0070 */
+ 
+     /* SET_SHADER_PROGRAM low bits = location+1 (same as textures): 1 = LOCAL
+      * (VRAM), 2 = MAIN (gcm/cube emits 0x00B90001 for its VRAM-resident FP). */
+     extern u32 cellGcmResolveLocated(int local, u32 offset);
+     u32 off = cellGcmResolveLocated((fp_addr & 0x3u) == 1, fp_addr & ~0x3u);
+-    if (off == 0xFFFFFFFFu) return NULL;
++    if (off == 0xFFFFFFFFu) { s_fp_null_reason = FPNULL_UNRESOLVED; return NULL; }   /* 0070 */
+ 
+     /* Content hash: inline constants are patched in place per frame (wave's
+      * stamp), so identity is the BYTES, not the address. */
+@@ -4596,7 +4647,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+         n = rsx_fp_decompile_buffered_shadow_color_expand_vol_ex(vm_base + off, 4096, fp_ctrl, cube_mask, vol_mask,
+                                                                  NULL, NULL, NULL, hlsl, sizeof(hlsl), NULL);
+     }
+-    if (n <= 0) { static int _e=0; if(PS3_LOG_FIRST(_e, 16)) printf("[FP] decompile fail (fp=0x%08X)\n", fp_addr); return NULL; }
++    if (n <= 0) { static int _e=0; if(PS3_LOG_FIRST(_e, 16)) printf("[FP] decompile fail (fp=0x%08X)\n", fp_addr); s_fp_null_reason = FPNULL_DECOMPILE; return NULL; }
+     if (unnorm_mask) {
+         rsx_fp_apply_unnorm_scale(hlsl, sizeof(hlsl), unnorm_mask, (const u32 (*)[3])unnorm_dim, cube_mask, vol_mask);
+     }
+@@ -4781,6 +4832,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+             printf("[FP] PS compile FAIL (fp=0x%08X): %s\n", fp_addr,
+                    e ? (const char*)e->lpVtbl->GetBufferPointer(e) : "?");
+         if (e) e->lpVtbl->Release(e);
++        s_fp_null_reason = FPNULL_COMPILE;   /* 0070 */
+         return NULL;
+     }
+     if (e) e->lpVtbl->Release(e);
+@@ -4885,6 +4937,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
+     if (FAILED(hr)) {
+         report_removed_device("CreateGraphicsPipelineState", hr);
+         static int _e3=0; if (PS3_LOG_FIRST(_e3, 16)) printf("[FP] PSO FAIL (fp=0x%08X, 0x%08lX)\n", fp_addr, hr);
++        s_fp_null_reason = FPNULL_PSO;   /* 0070 */
+         return NULL;
+     }
+     { static int _ok=0; if (PS3_LOG_FIRST(_ok, 32)) printf("[FP] guest FP pipeline ready (fp=0x%08X)\n", fp_addr); }
+@@ -5941,11 +5994,12 @@ static void ds_drop_note_draw(u32 d, u32 fp, u32 rt_off, u32 zeta_off, u64 zs_ke
+             "shared depth buffer (depth test %u write %u stencil %u)%c", s_dsdrop_draw, d, fp, rt_off, zeta_off,
+             (unsigned)(zs_key & 1u), (unsigned)((zs_key >> 1) & 1u), (unsigned)((zs_key >> 5) & 1u), 10);
+ }
+-static void ds_drop_note_tex(u32 d, int unit, u32 raw, u32 fmt, u32 fp)
++static void ds_drop_note_tex(u32 d, int unit, u32 raw, u32 fmt, u32 fp, int kept)
+ {
+     if (!drop_log_due(++s_dsdrop_tex, 16, 5000)) return;
+     fprintf(stderr, "[DSDROP] texture #%u: draw %u fp 0x%08X unit %d reads depth texture 0x%08X (fmt 0x%02X) with no depth surface "
+-            "kept at that offset: null view, lookups read 0%c", s_dsdrop_tex, d, fp, unit, raw, fmt, 10);
++            "kept at that offset: %s%c", s_dsdrop_tex, d, fp, unit, raw, fmt,
++            kept ? "the last good copy is bound (0069)" : "null view, lookups read 0", 10);
+ }
+ static void rt_drop_note_pool(u32 off, u32 w, u32 h, int kind)
+ {
+@@ -6203,6 +6257,14 @@ static void off_rt_forget_ds(int ds)
+     for (int i = 0; i < MAX_OFF_RTS; i++)
+         if (s_d3d.off_rt[i].conv_ds == ds) s_d3d.off_rt[i].conv_ds = -1;
+ }
++/* 0069: a depth-format texture whose depth surface has no slot this frame: the float copy last made of it, if one was ever
++ * converted (a copy whose surface was recreated or never copied holds no depth and is not used). -1: none, a null view. */
++static int off_rt_stale_depth_copy(u32 raw)
++{
++    const int rt = off_rt_find_kind(raw, OFFRT_DEPTHF);
++    if (rt < 0 || s_d3d.off_rt[rt].conv_ds < 0) return -1;
++    return rt;
++}
+ 
+ static D3D12_CPU_DESCRIPTOR_HANDLE off_rt_rtv(int slot)
+ {
+@@ -6295,9 +6357,34 @@ static void off_ds_transition(int i, D3D12_RESOURCE_STATES to)
+  * lost); a smaller one uses it as it is, so passes of two sizes sharing one
+  * depth surface do not recreate it every frame. With the pool full, an entry
+  * no pass bound this frame makes way. */
++/* 0069: the distinct depth surfaces one batch asks off_ds_get for (pool demand), its peak every 600 batches as [DSPEAK], and the
++ * screen-sized surfaces that took a slot from a smaller one ([DSDROP] evict). */
++static u32 s_dspeak_set[64], s_dspeak_n, s_dspeak_peak, s_dspeak_batches, s_dsevict;
++static void ds_peak_note(u32 off)
++{
++    for (u32 i = 0; i < s_dspeak_n; i++) if (s_dspeak_set[i] == off) return;
++    if (s_dspeak_n < 64u) s_dspeak_set[s_dspeak_n++] = off;
++}
++static void ds_peak_batch_begin(void)
++{
++    if (s_dspeak_n > s_dspeak_peak) s_dspeak_peak = s_dspeak_n;
++    s_dspeak_n = 0;
++    if (++s_dspeak_batches >= 600u) {
++        fprintf(stderr, "[DSPEAK] last 600 batches: peak %u distinct depth surfaces in a batch (pool %d)%c", s_dspeak_peak, MAX_OFF_DS, 10);
++        s_dspeak_peak = 0; s_dspeak_batches = 0;
++    }
++}
++static void ds_drop_note_evict(int slot, u32 off, u32 w, u32 h)
++{
++    ++s_dsevict;
++    if (s_dsevict <= 8u || (s_dsevict % 1000u) == 0)
++        fprintf(stderr, "[DSDROP] evict #%u: depth slot %d (0x%08X %ux%u, bound this frame) makes way for screen-sized 0x%08X %ux%u%c",
++                s_dsevict, slot, s_d3d.off_ds[slot].off, s_d3d.off_ds[slot].w, s_d3d.off_ds[slot].h, off, w, h, 10);
++}
+ static int off_ds_get(u32 off, u32 w, u32 h)
+ {
+     if (!off || !w || !h) return off_ds_find(off);
++    ds_peak_note(off);   /* 0069 */
+     int i = off_ds_find(off);
+     if (i >= 0) {
+         OffDS* z = &s_d3d.off_ds[i];
+@@ -6309,7 +6396,21 @@ static int off_ds_get(u32 off, u32 w, u32 h)
+         for (i = 0; i < MAX_OFF_DS && s_d3d.off_ds[i].res; i++) {}
+         if (i >= MAX_OFF_DS) {
+             for (i = 0; i < MAX_OFF_DS && s_d3d.off_ds[i].last_frame == s_d3d.frame_count; i++) {}
+-            if (i >= MAX_OFF_DS) { ds_drop_note_pool(off, w, h); return -1; }
++            if (i >= MAX_OFF_DS) {
++                /* 0069: a screen-sized surface (the main scene depth) is not left without a slot: the smallest surface bound
++                 * this frame that is not screen-sized makes way (its remaining passes use the shared buffer, as any overflow
++                 * did before). A pool of only screen-sized surfaces still overflows, logged. */
++                const int screen = w >= s_d3d.width && h >= s_d3d.height;
++                int victim = -1;
++                for (int k = 0; screen && k < MAX_OFF_DS; k++) {
++                    const OffDS* z = &s_d3d.off_ds[k];
++                    if (z->w >= s_d3d.width && z->h >= s_d3d.height) continue;
++                    if (victim < 0 || (u64)z->w * z->h < (u64)s_d3d.off_ds[victim].w * s_d3d.off_ds[victim].h) victim = k;
++                }
++                if (victim < 0) { ds_drop_note_pool(off, w, h); return -1; }
++                ds_drop_note_evict(victim, off, w, h);
++                i = victim;
++            }
+         }
+     }
+     if (!s_d3d.ds_heap) {
+@@ -7058,6 +7159,7 @@ static void render_frame(void)
+ static void render_frame_body(void)
+ {
+     vb_full_frame_report();   /* 0066: the batch about to be replayed: full vertex buffer? peak use */
++    ds_peak_batch_begin();    /* 0069: depth-pool demand of the batch before, a new count for this one */
+     double _rf0 = perf_on() ? perf_now() : 0.0;
+     u32 fi = s_d3d.frame_index;
+ 
+@@ -7466,9 +7568,11 @@ static void render_frame_body(void)
+              * draw (ds_convert). */
+             if (dr->tex[_u].set) {
+                 const int ds = off_ds_find(dr->tex[_u].raw);
+-                if (ds < 0 && tex_is_depth_fmt(dr->tex[_u].fmt & 0x9Fu))
+-                    ds_drop_note_tex(_d, _u, dr->tex[_u].raw, dr->tex[_u].fmt, dr->fp_addr);   /* 0062 */
+-                const int crt = ds >= 0 ? off_rt_find_kind(dr->tex[_u].raw, off_rt_kind_for_tex(dr->tex[_u].fmt)) : -1;
++                int crt = ds >= 0 ? off_rt_find_kind(dr->tex[_u].raw, off_rt_kind_for_tex(dr->tex[_u].fmt)) : -1;
++                if (ds < 0 && tex_is_depth_fmt(dr->tex[_u].fmt & 0x9Fu)) {
++                    crt = off_rt_stale_depth_copy(dr->tex[_u].raw);   /* 0069: the last good copy, -1 if none */
++                    ds_drop_note_tex(_d, _u, dr->tex[_u].raw, dr->tex[_u].fmt, dr->fp_addr, crt >= 0);   /* 0062 */
++                }
+                 if (crt >= 0) {
+                     dr->tex_rt[_u] = crt;
+                     dr->tex_ds[_u] = ds;
+@@ -8031,6 +8135,10 @@ static void render_frame_body(void)
+                 else s_d3d12_stats.vp_fallback_ps++;   /* no guest FP, or its PSO failed */
+                 const int fallback_color = !(s_d3d.tex_ready && s_d3d.pipeline_state_vp)
+                     && s_d3d.pipeline_state_vp_color != NULL;
++                if (!dpso && dr->fp_addr) {   /* 0070: a guest program without its pipeline: say so, or skip the draw */
++                    fp_fallback_note(d, dr->fp_addr, s_fp_null_reason, fp_fallback_skip(), fallback_color);
++                    if (fp_fallback_skip()) continue;
++                }
+                 ID3D12PipelineState* selected_pso = dpso ? dpso :
+                     vp_fallback_pso(bound_format, fallback_color,
+                                     !(dr->cull & RSX_CULLKEY_NOCLIP), dr_num_rts(dr));
+diff --git a/libs/video/tests/test_d3d12_compile_log.c b/libs/video/tests/test_d3d12_compile_log.c
+index 3cd91dc..a47fba1 100644
+--- a/libs/video/tests/test_d3d12_compile_log.c
++++ b/libs/video/tests/test_d3d12_compile_log.c
+@@ -71,7 +71,7 @@ int main(int argc, char** argv)
+     fputs(out, stderr);
+     CHECK(s_cmp_n == 2 && s_cmp_total_ms >= 50.0 && s_cmp_total_ms < 80.0 && s_perf_cmp_n == 2, "both compiles are counted and timed");
+     if (!strcmp(mode, "default")) {
+-        CHECK(strstr(out, "[COMPILE] fs prog 0x00A4D681 5") && strstr(out, " ms t=1234 (#1,"), "a 50 ms compile is printed with the flip clock");
++        CHECK(strstr(out, "[COMPILE] fs prog 0x00A4D681 5") && strstr(out, " t=1234 (#1,"), "a 50 ms compile is printed with the clock (and, with 0072, the frame number)");
+         CHECK(!strstr(out, "0x12345678"), "a 1 ms compile is not printed (threshold 20 ms)");
+         free(out);
+         out = capture_stderr(many);
+diff --git a/libs/video/tests/test_d3d12_depth_pool.c b/libs/video/tests/test_d3d12_depth_pool.c
+new file mode 100644
+index 0000000..a16826e
+--- /dev/null
++++ b/libs/video/tests/test_d3d12_depth_pool.c
+@@ -0,0 +1,113 @@
++/* 0069: the offscreen depth pool, in the default D3D12 backend, on a WARP device (no game).
++ *   1. Twelve distinct depth surfaces bound in one frame all get a slot (candidate run 164 asked for at least 8 a frame; with
++ *      the old 6-slot pool the seventh got -1 and its passes drew against the shared depth buffer).
++ *   2. With every slot bound this frame by smaller surfaces, a screen-sized one (the main scene depth) still gets a slot: the
++ *      smallest makes way, with a [DSDROP] evict line; one more small surface still gets -1.
++ *   3. [DSPEAK]: the distinct surfaces of a batch are counted and folded into the peak at the next batch.
++ *   4. off_rt_stale_depth_copy: a depth-format texture without a slot reads the last converted float copy; a copy never
++ *      converted, or none, gives -1 (a null view).
++ * Checks 1-2 use only off_ds_get, so on a tree without 0069 the test builds and FAILS; checks 3-4 need the 0069 helpers and
++ * count as failures when they are absent. python3 tools/test_d3d12_depth_pool.py */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_d3d12_backend.c"
++#include <io.h>
++
++u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
++static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); return 0; }
++unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
++u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
++int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
++void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
++u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory write"); }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 0; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
++                            else fprintf(stderr, "ok   %s\n", name); } while (0)
++
++static char* capture_stderr(void (*fn)(void))
++{
++    char path[] = "depth_pool_stderr.txt";
++    fflush(stderr);
++    const int saved = _dup(2);
++    FILE* f = fopen(path, "wb+");
++    if (!f || saved < 0) { fprintf(stderr, "FAIL fixture: cannot redirect stderr\n"); exit(1); }
++    _dup2(_fileno(f), 2);
++    fn();
++    fflush(stderr);
++    _dup2(saved, 2); _close(saved);
++    fseek(f, 0, SEEK_END); const long n = ftell(f); fseek(f, 0, SEEK_SET);
++    char* out = (char*)calloc(1, (size_t)n + 1);
++    if (out && n > 0) fread(out, 1, (size_t)n, f);
++    fclose(f); remove(path);
++    return out ? out : (char*)calloc(1, 1);
++}
++
++static int s_screen_slot, s_extra_slot;
++static void fill_and_pin(void)
++{
++    /* every remaining slot bound this frame by a 64x64 surface, one 32x32 (the smallest), then the screen-sized main depth */
++    for (u32 k = 12; k < (u32)MAX_OFF_DS; k++) (void)off_ds_get(0x02000000u + k * 0x10000u, k == 20 ? 32u : 64u, k == 20 ? 32u : 64u);
++    s_screen_slot = off_ds_get(0x0B300000u, 1280, 720);
++    s_extra_slot = off_ds_get(0x03000000u, 64, 64);
++}
++
++int main(void)
++{
++    vm_base = (u8*)calloc(1, 0x1000);
++    IDXGIFactory4* fac = NULL; IDXGIAdapter* warp = NULL; ID3D12Device* dev = NULL;
++    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&fac)) || FAILED(fac->lpVtbl->EnumWarpAdapter(fac, &IID_IDXGIAdapter, (void**)&warp)) ||
++        FAILED(D3D12CreateDevice((IUnknown*)warp, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void**)&dev))) {
++        fprintf(stderr, "FAIL fixture: no WARP device\n"); return 1;
++    }
++    D3D12_DESCRIPTOR_HEAP_DESC hd = {0}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = SRV_HEAP_SIZE;
++    if (FAILED(dev->lpVtbl->CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void**)&s_d3d.srv_heap))) { fprintf(stderr, "FAIL fixture: heap\n"); return 1; }
++    s_d3d.device = dev;
++    s_d3d.srv_inc = dev->lpVtbl->GetDescriptorHandleIncrementSize(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    s_d3d.width = 1280; s_d3d.height = 720; s_d3d.frame_count = 5;
++
++    /* 1. twelve distinct surfaces in one frame */
++    int got[12], distinct = 1, all = 1;
++    for (u32 k = 0; k < 12; k++) { got[k] = off_ds_get(0x01000000u + k * 0x100000u, 256, 256); if (got[k] < 0) all = 0; }
++    for (int a = 0; a < 12; a++) for (int b = a + 1; b < 12; b++) if (got[a] >= 0 && got[a] == got[b]) distinct = 0;
++    fprintf(stderr, "pool %d: slots for the 12 surfaces:", MAX_OFF_DS); for (int k = 0; k < 12; k++) fprintf(stderr, " %d", got[k]); fprintf(stderr, "\n");
++    CHECK(all && distinct, "twelve distinct depth surfaces in one frame all get their own slot");
++
++    /* 2. the main scene depth with the pool full of smaller surfaces bound this frame */
++    char* out = capture_stderr(fill_and_pin);
++    fputs(out, stderr);
++    CHECK(s_screen_slot >= 0 && s_d3d.off_ds[s_screen_slot].off == 0x0B300000u && s_d3d.off_ds[s_screen_slot].w == 1280,
++          "a screen-sized depth surface gets a slot when every slot is bound this frame");
++    CHECK(strstr(out, "[DSDROP] evict #1") && strstr(out, "32x32"), "... the smallest bound surface (32x32) makes way, logged");
++    CHECK(s_extra_slot < 0, "one more small surface still gets no slot");
++    free(out);
++
++#ifdef RSX_DS_POOL_0069
++    /* 3. the batch's demand */
++    ds_peak_batch_begin();
++    CHECK(s_dspeak_peak >= (u32)MAX_OFF_DS + 1u && s_dspeak_n == 0, "[DSPEAK]: the batch's distinct surfaces (33 asked) are folded into the peak");
++    /* 4. the last good float copy */
++    memset(s_d3d.off_rt, 0, sizeof s_d3d.off_rt);
++    CHECK(off_rt_stale_depth_copy(0x0EDD0000u) == -1, "no copy: -1 (null view)");
++    s_d3d.off_rt[4].res = (ID3D12Resource*)(uintptr_t)0x9000; s_d3d.off_rt[4].off = 0x0EDD0000u; s_d3d.off_rt[4].kind = OFFRT_DEPTHF;
++    s_d3d.off_rt[4].conv_ds = -1;
++    CHECK(off_rt_stale_depth_copy(0x0EDD0000u) == -1, "a copy that was never converted: -1");
++    s_d3d.off_rt[4].conv_ds = 3;
++    CHECK(off_rt_stale_depth_copy(0x0EDD0000u) == 4, "a converted copy is reused for the slot-less depth texture");
++    s_d3d.off_rt[4].res = NULL;
++#else
++    CHECK(0, "0069 helpers (ds_peak_batch_begin, off_rt_stale_depth_copy) present");
++#endif
++    fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++    return failures ? 1 : 0;
++}
+diff --git a/libs/video/tests/test_d3d12_drop_logs.c b/libs/video/tests/test_d3d12_drop_logs.c
+index db758fd..734a848 100644
+--- a/libs/video/tests/test_d3d12_drop_logs.c
++++ b/libs/video/tests/test_d3d12_drop_logs.c
+@@ -60,7 +60,7 @@ static int count_of(const char* hay, const char* needle)
+ }
+ 
+ static int s_ret;
+-static void ds_seventh(void* ctx) { int times = *(int*)ctx; for (int k = 0; k < times; k++) s_ret = off_ds_get(0x0FC00000u, 1024, 1024); }
++static void ds_seventh(void* ctx) { int times = *(int*)ctx; for (int k = 0; k < times; k++) s_ret = off_ds_get(0x7F000000u, 1024, 1024); }
+ static void rt_new(void* ctx) { int times = *(int*)ctx; for (int k = 0; k < times; k++) s_ret = off_rt_get(0x0F800000u, 256, 256, 0x08u); }
+ 
+ int main(void)
+@@ -77,9 +77,9 @@ int main(void)
+     }
+     int once = 1;
+     char* out = capture_stderr(ds_seventh, &once);
+-    CHECK(s_ret == -1, "a seventh depth surface with all six bound this frame gets no slot (-1, unchanged)");
+-    CHECK(strstr(out, "[DSDROP] pool") && strstr(out, "0x0FC00000") && strstr(out, "0x0E000000") && strstr(out, "0x0F400000"),
+-          "... and a [DSDROP] pool line names it and the six slot offsets");
++    CHECK(s_ret == -1, "one more depth surface with every slot bound this frame gets no slot (-1, unchanged)");
++    CHECK(strstr(out, "[DSDROP] pool") && strstr(out, "0x7F000000") && strstr(out, "0x0E000000") && strstr(out, "0x0E400000"),
++          "... and a [DSDROP] pool line names it and the slot offsets");
+     free(out);
+ 
+     /* 3. rate limit: 2000 more attempts print 7 more (to 8) plus #1000 and #2000 */
+diff --git a/libs/video/tests/test_d3d12_fp_fallback.c b/libs/video/tests/test_d3d12_fp_fallback.c
+new file mode 100644
+index 0000000..c3abef9
+--- /dev/null
++++ b/libs/video/tests/test_d3d12_fp_fallback.c
+@@ -0,0 +1,91 @@
++/* 0070: why a draw's guest fragment-program pipeline is missing, and the [FPFALLBACK] line, in the default D3D12 backend, no
++ * device.
++ *   1. vp_get_fp_pso records the reason it returns NULL: no program address; no vertex shader for the draw (no per-draw VS and no
++ *      primary VS blob); a program address that does not resolve.
++ *   2. RSX_FP_FALLBACK: unset = draw with the fallback (unchanged), "skip" = skip.
++ *   3. [FPFALLBACK] lines name the draw, the program and the reason; first 16, then every 1000th.
++ * The replay's use of it (draw or skip) runs in render_frame (device): not covered here (not run).
++ * python3 tools/test_d3d12_fp_fallback.py */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_d3d12_backend.c"
++#include <io.h>
++
++u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
++static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); return 0; }
++unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
++u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
++static int s_unresolved;
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return s_unresolved ? 0xFFFFFFFFu : offset; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
++int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
++void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
++u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory write"); }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 0; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
++                            else fprintf(stderr, "ok   %s\n", name); } while (0)
++
++static char* capture_stderr(void (*fn)(void))
++{
++    char path[] = "fp_fallback_stderr.txt";
++    fflush(stderr);
++    const int saved = _dup(2);
++    FILE* f = fopen(path, "wb+");
++    if (!f || saved < 0) { fprintf(stderr, "FAIL fixture: cannot redirect stderr\n"); exit(1); }
++    _dup2(_fileno(f), 2);
++    fn();
++    fflush(stderr);
++    _dup2(saved, 2); _close(saved);
++    fseek(f, 0, SEEK_END); const long n = ftell(f); fseek(f, 0, SEEK_SET);
++    char* out = (char*)calloc(1, (size_t)n + 1);
++    if (out && n > 0) fread(out, 1, (size_t)n, f);
++    fclose(f); remove(path);
++    return out ? out : (char*)calloc(1, 1);
++}
++static int count_of(const char* hay, const char* needle)
++{
++    int n = 0; for (const char* p = hay; (p = strstr(p, needle)) != NULL; p += strlen(needle)) n++;
++    return n;
++}
++static ID3D12PipelineState* get(int vs_idx, u32 fp)
++{
++    static const u32 ud[16][3];
++    return vp_get_fp_pso(vs_idx, fp, 0, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0xF, 0, 0, 0, 0, ud, 0, 7, 0.0f, NULL, 0);
++}
++static void one(void) { fp_fallback_note(12, 0x0072DB81u, FPNULL_NO_VS, 0, 1); }
++static void many(void) { for (int i = 0; i < 2000; i++) fp_fallback_note(13, 0x0072E201u, FPNULL_UNRESOLVED, 1, 0); }
++
++int main(int argc, char** argv)
++{
++    const int skip = argc > 1 && !strcmp(argv[1], "skip");
++    if (skip) _putenv("RSX_FP_FALLBACK=skip");
++    vm_base = (u8*)calloc(1, 0x10000);
++    s_d3d.vp_vs_blob = NULL; s_d3d.vp_vs_n = 0;
++    CHECK(get(-1, 0) == NULL && s_fp_null_reason == FPNULL_NO_FP, "no program address: NULL, reason 'no fragment program'");
++    CHECK(get(-1, 0x00001001u) == NULL && s_fp_null_reason == FPNULL_NO_VS, "no per-draw VS and no primary VS: reason 'no vertex shader'");
++    D3DCreateBlob(16, &s_d3d.vp_vs_blob);   /* a primary VS blob exists: the next stop is the address */
++    s_unresolved = 1;
++    CHECK(get(-1, 0x00001001u) == NULL && s_fp_null_reason == FPNULL_UNRESOLVED, "an address that does not resolve: reason 'program address does not resolve'");
++    s_unresolved = 0;
++
++    CHECK(fp_fallback_skip() == skip, skip ? "RSX_FP_FALLBACK=skip: skip such draws" : "RSX_FP_FALLBACK unset: draw with the fallback (unchanged)");
++    char* out = capture_stderr(one);
++    fputs(out, stderr);
++    CHECK(strstr(out, "[FPFALLBACK] #1 draw 12 fp 0x0072DB81 (no vertex shader for the draw): drawn with the fallback colour PS") != NULL,
++          "the line names the draw, the program, the reason and what was drawn");
++    free(out);
++    out = capture_stderr(many);
++    CHECK(count_of(out, "[FPFALLBACK]") == 17 && strstr(out, "skipped (RSX_FP_FALLBACK=skip)"), "2000 more: 15 more lines, #1000 and #2000");
++    free(out);
++    fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++    return failures ? 1 : 0;
++}
+diff --git a/libs/video/tests/test_d3d12_shader_opt.c b/libs/video/tests/test_d3d12_shader_opt.c
+new file mode 100644
+index 0000000..3a2070d
+--- /dev/null
++++ b/libs/video/tests/test_d3d12_shader_opt.c
+@@ -0,0 +1,110 @@
++/* 0072: D3D12_SHADER_OPT for the guest programs and its place in the 0065 cache key, and the frame number in [COMPILE], in the
++ * default D3D12 backend, no device (D3DCompile only). The runner calls this four times in one folder, sharing one cache file:
++ *   "first"   (level 1, the default): a program is compiled and stored; flags 0.
++ *   "skip"    (D3D12_SHADER_OPT=skip): the level-1 entry is NOT served for the same source; it is compiled and stored under its
++ *             own key, and served from memory the second time; flags D3DCOMPILE_SKIP_OPTIMIZATION.
++ *   "again"   (default): the level-1 entry is served (default-level keys are unchanged, so 0065 cache files stay valid).
++ *   "level0"  (D3D12_SHADER_OPT=0): flags D3DCOMPILE_OPTIMIZATION_LEVEL0.
++ *   "garbage" (D3D12_SHADER_OPT=fast, then 7, then 12): level 1 (flags 0), not atoi's 0.
++ * On a tree without 0072 "first" passes (it checks only the compile and store there) and the "skip" run is served the level-1
++ * entry and FAILS: the behaviour, not a marker. python3 tools/test_d3d12_shader_opt.py */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_d3d12_backend.c"
++#include <io.h>
++
++u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
++static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); return 0; }
++unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
++u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
++int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
++void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
++u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory write"); }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 0; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
++                            else fprintf(stderr, "ok   %s\n", name); } while (0)
++
++static const char* PS_A = "float4 main(float4 p : SV_Position) : SV_Target { float s = 0; for (int i = 0; i < 4; i++) s += sin(p.x * i); return float4(s, 0.5, 0.25, 1); }";
++static int compile_a(void)
++{
++    ID3DBlob *b = NULL, *err = NULL;
++    const HRESULT hr = guest_compile(PS_A, strlen(PS_A), "guest_fp", "ps_5_0", &b, &err);
++    if (err) err->lpVtbl->Release(err);
++    if (b) b->lpVtbl->Release(b);
++    return SUCCEEDED(hr);
++}
++static char* capture_stderr(void (*fn)(void))
++{
++    char path[] = "shader_opt_stderr.txt";
++    fflush(stderr);
++    const int saved = _dup(2);
++    FILE* f = fopen(path, "wb+");
++    if (!f || saved < 0) { fprintf(stderr, "FAIL fixture: cannot redirect stderr\n"); exit(1); }
++    _dup2(_fileno(f), 2);
++    fn();
++    fflush(stderr);
++    _dup2(saved, 2); _close(saved);
++    fseek(f, 0, SEEK_END); const long n = ftell(f); fseek(f, 0, SEEK_SET);
++    char* out = (char*)calloc(1, (size_t)n + 1);
++    if (out && n > 0) fread(out, 1, (size_t)n, f);
++    fclose(f); remove(path);
++    return out ? out : (char*)calloc(1, 1);
++}
++static void note(void) { s_d3d.frame_count = 42; compile_note("fs", 0x00A4D681u, cmp_now_ms() - 30.0); }
++
++int main(int argc, char** argv)
++{
++    const char* mode = argc > 1 ? argv[1] : "first";
++    _putenv("D3D12_SHADER_CACHE=shader_opt_cache.bin");
++    if (!strcmp(mode, "skip")) _putenv("D3D12_SHADER_OPT=skip");
++    if (!strcmp(mode, "level0")) _putenv("D3D12_SHADER_OPT=0");
++    if (!strcmp(mode, "garbage")) _putenv(argc > 2 ? argv[2] : "D3D12_SHADER_OPT=fast");
++    if (!strcmp(mode, "first")) remove("shader_opt_cache.bin");
++    vm_base = (u8*)calloc(1, 0x1000);
++
++    if (!strcmp(mode, "first")) {
++        CHECK(compile_a() && s_shc_compiled == 1 && s_shc_hits == 0, "level 1: compiled and stored");
++#ifdef RSX_SHADER_OPT_0072
++        CHECK(guest_compile_flags() == 0, "default flags 0 (level 1, as before)");
++        char* out = capture_stderr(note);
++        CHECK(strstr(out, "[COMPILE] fs prog 0x00A4D681") && strstr(out, " frame 42 t="), "[COMPILE] carries the frame number");
++        free(out);
++#endif
++    } else if (!strcmp(mode, "skip")) {
++        CHECK(compile_a() && s_shc_compiled == 1 && s_shc_hits == 0, "skip: the level-1 entry is not served for the same source");
++        CHECK(compile_a() && s_shc_compiled == 1 && s_shc_hits == 1, "skip: its own entry is served the second time");
++#ifdef RSX_SHADER_OPT_0072
++        CHECK(guest_compile_flags() == D3DCOMPILE_SKIP_OPTIMIZATION, "skip: D3DCOMPILE_SKIP_OPTIMIZATION");
++#endif
++    } else if (!strcmp(mode, "again")) {
++        CHECK(compile_a() && s_shc_compiled == 0 && s_shc_hits == 1 && s_shc_n == 2,
++              "default again: the level-1 entry is served (keys unchanged), the file holds both levels");
++    } else if (!strcmp(mode, "level0")) {
++#ifdef RSX_SHADER_OPT_0072
++        CHECK(guest_compile_flags() == D3DCOMPILE_OPTIMIZATION_LEVEL0, "D3D12_SHADER_OPT=0: D3DCOMPILE_OPTIMIZATION_LEVEL0");
++#else
++        CHECK(0, "0072 present");
++#endif
++        remove("shader_opt_cache.bin");
++    } else if (!strcmp(mode, "garbage")) {
++#ifdef RSX_SHADER_OPT_0072
++        CHECK(guest_compile_flags() == 0, "D3D12_SHADER_OPT=<garbage>: level 1 (flags 0)");
++#else
++        CHECK(0, "0072 present");
++#endif
++    }
++    shc_close();
++    fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++    return failures ? 1 : 0;
++}
+diff --git a/tools/test_d3d12_depth_pool.py b/tools/test_d3d12_depth_pool.py
+new file mode 100644
+index 0000000..ed51d73
+--- /dev/null
++++ b/tools/test_d3d12_depth_pool.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python3
++"""0069: the D3D12 backend's offscreen depth pool (32 slots, the screen-sized depth pinned, [DSPEAK], the last good depth copy); WARP device, no game (Windows).
++
++Builds libs/video/tests/test_d3d12_depth_pool.c (which includes rsx_d3d12_backend.c) with clang-cl and runs it. Skips off Windows."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_d3d12_depth_pool.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc or "clang" not in cc.lower():
++        print("SKIP: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 0
++    with tempfile.TemporaryDirectory(prefix="d3d12-depth-pool-") as tmp:
++        exe = Path(tmp) / "test_d3d12_depth_pool.exe"
++        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
++               "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
++               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
++               "user32.lib", "gdi32.lib", "ole32.lib"]
++        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        run = subprocess.run([str(exe)], cwd=tmp, capture_output=True, text=True, timeout=120)
++        sys.stderr.write(run.stderr)
++        last = (run.stderr.strip().splitlines() or [""])[-1]
++        if run.returncode:
++            print("FAIL", last)
++            return 1
++        print("PASS depth pool", last)
++        return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/test_d3d12_fp_fallback.py b/tools/test_d3d12_fp_fallback.py
+new file mode 100644
+index 0000000..faebfab
+--- /dev/null
++++ b/tools/test_d3d12_fp_fallback.py
+@@ -0,0 +1,49 @@
++#!/usr/bin/env python3
++"""0070: the reason a guest fragment-program pipeline is missing, [FPFALLBACK] and RSX_FP_FALLBACK=skip in the D3D12 backend; no device (Windows).
++
++Builds libs/video/tests/test_d3d12_fp_fallback.c (which includes rsx_d3d12_backend.c) with clang-cl and runs it: default, and "skip" (RSX_FP_FALLBACK=skip). Skips off Windows."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_d3d12_fp_fallback.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc or "clang" not in cc.lower():
++        print("SKIP: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 0
++    with tempfile.TemporaryDirectory(prefix="d3d12-fp-fallback-") as tmp:
++        exe = Path(tmp) / "test_d3d12_fp_fallback.exe"
++        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
++               "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
++               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
++               "user32.lib", "gdi32.lib", "ole32.lib"]
++        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        for args in ([], ["skip"]):
++            run = subprocess.run([str(exe), *args], cwd=tmp, capture_output=True, text=True, timeout=120)
++            sys.stderr.write(run.stderr)
++            last = (run.stderr.strip().splitlines() or [""])[-1]
++            if run.returncode:
++                print("FAIL", args, last)
++                return 1
++            print("PASS fp fallback", args or "default", last)
++        return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/test_d3d12_shader_opt.py b/tools/test_d3d12_shader_opt.py
+new file mode 100644
+index 0000000..f14c6cc
+--- /dev/null
++++ b/tools/test_d3d12_shader_opt.py
+@@ -0,0 +1,50 @@
++#!/usr/bin/env python3
++"""0072: D3D12_SHADER_OPT for the guest programs, its place in the 0065 cache key, and the frame number in [COMPILE]; no device (D3DCompile only, Windows).
++
++Builds libs/video/tests/test_d3d12_shader_opt.c (which includes rsx_d3d12_backend.c) with clang-cl and runs it four times in one folder (first / skip / again / level0) sharing one cache file. Skips off Windows."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_d3d12_shader_opt.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc or "clang" not in cc.lower():
++        print("SKIP: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 0
++    with tempfile.TemporaryDirectory(prefix="d3d12-shader-opt-") as tmp:
++        exe = Path(tmp) / "test_d3d12_shader_opt.exe"
++        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
++               "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
++               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
++               "user32.lib", "gdi32.lib", "ole32.lib"]
++        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        for args in (["first"], ["skip"], ["again"], ["level0"], ["garbage", "D3D12_SHADER_OPT=fast"],
++                     ["garbage", "D3D12_SHADER_OPT=7"], ["garbage", "D3D12_SHADER_OPT=12"]):
++            run = subprocess.run([str(exe), *args], cwd=tmp, capture_output=True, text=True, timeout=120)
++            sys.stderr.write(run.stderr)
++            last = (run.stderr.strip().splitlines() or [""])[-1]
++            if run.returncode:
++                print("FAIL", args, last)
++                return 1
++            print("PASS shader opt", args or "default", last)
++        return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+-- 
+2.54.0.windows.1
+

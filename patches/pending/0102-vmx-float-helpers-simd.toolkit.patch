@@ -1,0 +1,405 @@
+spu-perf 0102: the VMX float helpers four lanes at a time (SSE4.1), bit-identical to the scalar forms
+
+Tree: TOOLKIT (base fd215f9). git apply --check OK; applies alone and with 0101 in either order.
+Status: NOT RUN in the game. REBUILDS EVERY LIFTED PPU TU (ppu_vmx.h is included by all of them).
+Symptom: run 174 (split-screen): the PPU main thread is 38.7 s busy in 62 s; 17.9 s of that is in out-of-line
+  VMX float helpers: vmaddfp 10.1 s, vaddfp 4.1, vrsqrtefp 0.9, vnmsubfp 0.9, vsubfp 0.7, vminfp 0.7, vmaxfp 0.6
+  (plus 0.5 s in fmaf() fallbacks under vmaddfp). The lifted code has ~17,400 call sites of these 8 helpers.
+Cause: each helper is a per-lane scalar loop with byte-wise big-endian loads/stores, too big to inline
+  (llvm-nm of a cand lifted object: all 8 are out-of-line functions); vmaddfp/vnmsubfp also send every lane
+  whose double sum is zero, infinite, NaN or >= 2^128 to the CRT fmaf().
+Fix (runtime/ppu/ppu_vmx.h): under __SSE4_1__ (the runtime's existing flag) vaddfp vsubfp vmaxfp vminfp vmaddfp
+  vnmsubfp vrefp vrsqrtefp are always_inline SSE4.1 code: pshufb byte-swapped load/store, the same NJ flush, the
+  same lane-wise IEEE op (addps/subps/maxps/minps/divps/sqrtps), the same NaN rules (vmx_vnan2/vnan1/vmx_fix),
+  max/min's zero rule (x AND y / x OR y). vmaddfp/vnmsubfp: vmx_fmaf's double method four lanes at a time;
+  lanes on a float rounding midpoint or with a sum below the normal range still go to fmaf() (cold, out of
+  line); exact-zero, >= 2^128, inf and NaN sums are converted in the vector (provably fmaf's answer, comment in
+  the header). With __FMA__ it is _mm_fmadd_ps (= fmaf per lane). The scalar forms stay as vmx_*_ref;
+  VMX_SCALAR_HELPERS selects them. <smmintrin.h>/<immintrin.h> included outside extern "C".
+Tests (all 0 mismatches):
+  - tests/test_vmx_float_simd.c (new, ctest vmx_float_simd): SIMD vs vmx_*_ref, NJ clear and set, every lane:
+    44^3 edge-class triples in lane 0 with class-mixed other lanes (1,362,944 op cases) + 160,000,000 random
+    op cases (raw; mid range; cancellation; exact-zero sums; products half an ulp from a normal or subnormal
+    addend = the double path's double-rounding midpoints; mixed), destination aliasing each source.
+    Built as C (-msse4.1), as C (-mavx2 -mfma, FMA form) and as C++ (/TP -std:c++20, as the lifted TUs).
+  - mutation check (tools\mutate_vmx_test.ps1, evidence\0102-mutation-test.txt): 8 semantic mutations (no
+    midpoint check, no range check, wrong max zero rule, no output flush, A-NaN precedence dropped, vnmsubfp not
+    negated, inf/NaN/overflow lanes zeroed, small sums double-rounded) are all CAUGHT; the non-semantic control
+    (zero sums sent to fmaf instead) is not, as it must not be.
+  - lane test tests\vmx_xver (evidence\0102-xver*.txt): the new helpers against the PRISTINE pre-0102 header in
+    another TU: 2,000,000 cases x 8 ops x 2 NJ states + 200,000 register files through a generated 256-call
+    program in the main thread's op mix, both NJ states.
+  - upstream tests/test_vmx_fmaf.c with the new header (-msse4.1; -msse4.1 -mno-fma; -mavx2 -mfma): 20M cases,
+    0 differ.
+Check that fails before / passes after: python -I -B tools\check_vmx_inlined.py <lifted obj or dir>
+  (cand object: FAIL, 8 helpers out of line; 0102 object: PASS, only the cold vmx__fmaf_fix remains).
+Benchmark (9950X3D, pinned core, generated 256-call program, lifter call shape, median of 9): old 2493 ns ->
+  0102 711 ns (0.285); with PORT_PPU_FMA (0103) 238 ns (0.098). Old helpers may be inlined in the benchmark
+  (they are not in the game), so this understates. Projection (not run): 17.9 s -> ~5 s of main-thread time
+  (~33% of its busy time) with 0102 alone, ~1.8 s with 0103.
+Compile cost: ppu_recomp_041.cpp (most vmx calls, 1111 vmaddfp) 15 s -> 22 s, object 9.0 -> 13.1 MB.
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f0a6fcb..cdea81a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -615,6 +615,19 @@ if(PS3RECOMP_BUILD_TESTS)
+     add_test(NAME vmx_fmaf COMMAND test_vmx_fmaf)
+     set_tests_properties(vmx_fmaf PROPERTIES TIMEOUT 120)
+ 
++    # The four-lane VMX float helpers (runtime/ppu/ppu_vmx.h, SSE4.1) against their scalar forms, VSCR[NJ] clear
++    # and set (spu-perf 0102). Without SSE4.1 the helpers are the scalar forms and the test reports nothing to do.
++    add_executable(test_vmx_float_simd tests/test_vmx_float_simd.c)
++    target_compile_options(test_vmx_float_simd PRIVATE -UNDEBUG)
++    if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
++        target_compile_options(test_vmx_float_simd PRIVATE -msse4.1)
++    endif()
++    if(NOT WIN32)
++        target_link_libraries(test_vmx_float_simd PRIVATE m)
++    endif()
++    add_test(NAME vmx_float_simd COMMAND test_vmx_float_simd)
++    set_tests_properties(vmx_float_simd PROPERTIES TIMEOUT 300)
++
+     # Current colors are explicit shader inputs even when they equal the
+     # hardware default; exercise both compact fetch entry points without a GPU.
+     add_executable(test_vertex_current_color
+diff --git a/runtime/ppu/ppu_vmx.h b/runtime/ppu/ppu_vmx.h
+index c89245a..260fed3 100644
+--- a/runtime/ppu/ppu_vmx.h
++++ b/runtime/ppu/ppu_vmx.h
+@@ -18,6 +18,14 @@
+ #include <stdint.h>
+ #include <string.h>
+ #include <math.h>
++#if defined(__SSE4_1__) && !defined(__ARM_NEON) && !defined(VMX_SCALAR_HELPERS)
++/* the four-lane float helpers (spu-perf 0102); included here, outside extern "C" */
++#if defined(__FMA__)
++#include <immintrin.h>
++#else
++#include <smmintrin.h>
++#endif
++#endif
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -270,10 +278,10 @@ VMX_INL float vmx_minf(float x, float y) {
+     if (x == 0 && y == 0) return signbit(x) ? x : y;      /* min(-0,+0) = -0 */
+     return x < y ? x : y;
+ }
+-VMX_FBIN(vmx_vaddfp, vmx_f(x) + vmx_f(y), 1)
+-VMX_FBIN(vmx_vsubfp, vmx_f(x) - vmx_f(y), 1)
+-VMX_FBIN(vmx_vmaxfp, vmx_maxf(vmx_f(x), vmx_f(y)), 0)
+-VMX_FBIN(vmx_vminfp, vmx_minf(vmx_f(x), vmx_f(y)), 0)
++VMX_FBIN(vmx_vaddfp_ref, vmx_f(x) + vmx_f(y), 1)
++VMX_FBIN(vmx_vsubfp_ref, vmx_f(x) - vmx_f(y), 1)
++VMX_FBIN(vmx_vmaxfp_ref, vmx_maxf(vmx_f(x), vmx_f(y)), 0)
++VMX_FBIN(vmx_vminfp_ref, vmx_minf(vmx_f(x), vmx_f(y)), 0)
+ 
+ /* Fused multiply-add without a libm call per lane. Without -mfma, fmaf is a
+  * software routine on MinGW, and vmaddfp/vnmsubfp called it once per lane. The
+@@ -296,12 +304,12 @@ VMX_INL float vmx_fmaf(float x, float z, float y) {
+     return fmaf(x, z, y);
+ #endif
+ }
+-VMX_INL void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
++VMX_INL void vmx_vmaddfp_ref(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
+     for (int i = 0; i < 4; i++) {
+         float x = vmx_f(vmx_flush(vmx_w(a, i), vscr)), y = vmx_f(vmx_flush(vmx_w(b, i), vscr)),
+               z = vmx_f(vmx_flush(vmx_w(c, i), vscr));
+         vmx_sw(r, i, vmx_flush(vmx_fix(vmx_u(vmx_fmaf(x, z, y))), vscr)); } VMX_OUT; }
+-VMX_INL void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
++VMX_INL void vmx_vnmsubfp_ref(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
+     for (int i = 0; i < 4; i++) {
+         float x = vmx_f(vmx_flush(vmx_w(a, i), vscr)), y = vmx_f(vmx_flush(vmx_w(b, i), vscr)),
+               z = vmx_f(vmx_flush(vmx_w(c, i), vscr));
+@@ -312,8 +320,8 @@ VMX_INL void name(VMX_D, VMX_B, uint32_t vscr) { const uint8_t* b = (const uint8
+     for (int i = 0; i < 4; i++) { uint32_t y = vmx_w(b, i); if (flush_in) y = vmx_flush(y, vscr); \
+         float f = vmx_f(y); uint32_t z = vmx_u(expr); \
+         vmx_sw(r, i, nanmode == 2 ? vmx_flush(vmx_vnan1(z, y), vscr) : vmx_fix(z)); } VMX_OUT; }
+-VMX_FUN(vmx_vrefp, 1.0f / f, 1, 2)
+-VMX_FUN(vmx_vrsqrtefp, 1.0f / sqrtf(f), 1, 2)
++VMX_FUN(vmx_vrefp_ref, 1.0f / f, 1, 2)
++VMX_FUN(vmx_vrsqrtefp_ref, 1.0f / sqrtf(f), 1, 2)
+ VMX_FUN(vmx_vexptefp, exp2f(f), 0, 1)
+ VMX_FUN(vmx_vlogefp, log2f(f), 0, 1)
+ VMX_FUN(vmx_vrfin, nearbyintf(f), 0, 2)      /* host default rounding: to nearest even */
+@@ -321,6 +329,132 @@ VMX_FUN(vmx_vrfiz, truncf(f), 0, 2)
+ VMX_FUN(vmx_vrfip, ceilf(f), 1, 2)
+ VMX_FUN(vmx_vrfim, floorf(f), 1, 2)
+ 
++/* ---- the float helpers four lanes at a time (spu-perf 0102) ----
++ * The lifted PPU code calls one of these per VMX float instruction, and in Warhawk's split-screen profile
++ * (run 174) the scalar forms were 17.9 s of the main thread's 38.7 s busy: per lane, four byte loads, the flush,
++ * the operation and four byte stores, out of line. These are the same instructions as SSE4.1 vector code:
++ *   - one byte-swapping load per operand and one byte-swapping store (the registers are held big-endian);
++ *   - the same flush (VSCR[NJ]: a zero exponent keeps only the sign), on the same operands and the result;
++ *   - the same host IEEE operation in each lane: addps/subps/maxps/minps/divps/sqrtps are the lane-wise
++ *     addss/subss/maxss/minss/divss/sqrtss the scalar forms compile to, under the same MXCSR (the scalar
++ *     forms already assume round to nearest and no FTZ/DAZ: nothing in the runtime changes MXCSR);
++ *   - the same NaN rules (vmx_vnan2 / vmx_vnan1 / vmx_fix) and, for max/min, the same answer for two zeros;
++ *   - vmaddfp/vnmsubfp keep vmx_fmaf's method four lanes at a time: the double product is exact, one double
++ *     add, and a lane whose double sum is on a float rounding midpoint or below the normal float range is
++ *     handed to fmaf() itself, out of line. Three kinds of lane that vmx_fmaf also hands over are converted in
++ *     the vector instead, because the convert gives fmaf's answer: an exact zero sum (with fmaf's sign: a
++ *     nonzero exact sum never rounds to zero in double, gradual underflow and the smallest nonzero sum being
++ *     2^-298); a finite sum of 2^128 or more (the exact sum is then above FLT_MAX + half an ulp, so fmaf
++ *     overflows too; finite floats cannot overflow the double); an infinite or NaN sum (an infinite or NaN
++ *     operand: fmaf gives the same infinity, or a NaN, which vmx_fix replaces either way).
++ *     With -mfma (__FMA__) it is vfmadd*ps, which IS fmaf in each lane.
++ * The scalar forms stay as vmx_*_ref, and tests/test_vmx_float_simd.c checks every lane of these against them
++ * (and the _ref forms against the header before this change). VMX_SCALAR_HELPERS selects the scalar forms. */
++#if defined(__SSE4_1__) && !defined(__ARM_NEON) && !defined(VMX_SCALAR_HELPERS)
++#if defined(__GNUC__) || defined(__clang__)
++#define VMX_SIMD_INL  static inline __attribute__((always_inline))
++#define VMX_SIMD_COLD static __attribute__((noinline, cold, unused))
++#else
++#define VMX_SIMD_INL  static __forceinline
++#define VMX_SIMD_COLD static __declspec(noinline)
++#endif
++#define VMX__PS(v) _mm_castsi128_ps(v)
++#define VMX__SI(v) _mm_castps_si128(v)
++VMX_SIMD_INL __m128i vmx__bswap(__m128i v) {
++    return _mm_shuffle_epi8(v, _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12));
++}
++VMX_SIMD_INL __m128i vmx__ld(const void* p) { return vmx__bswap(_mm_loadu_si128((const __m128i*)p)); }
++VMX_SIMD_INL void vmx__st(void* p, __m128i v) { _mm_storeu_si128((__m128i*)p, vmx__bswap(v)); }
++VMX_SIMD_INL __m128i vmx__nj(uint32_t vscr) { return _mm_set1_epi32((vscr & VMX_NJ) ? -1 : 0); }
++/* vmx_flush in each lane */
++VMX_SIMD_INL __m128i vmx__flush(__m128i x, __m128i nj) {
++    const __m128i den = _mm_cmpeq_epi32(_mm_and_si128(x, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128());
++    return _mm_andnot_si128(_mm_and_si128(_mm_and_si128(den, nj), _mm_set1_epi32(0x7FFFFFFF)), x);
++}
++VMX_SIMD_INL __m128i vmx__isnan(__m128i x) {
++    return _mm_cmpgt_epi32(_mm_and_si128(x, _mm_set1_epi32(0x7FFFFFFF)), _mm_set1_epi32(0x7F800000));
++}
++VMX_SIMD_INL __m128i vmx__fix(__m128i r) { return _mm_blendv_epi8(r, _mm_set1_epi32(0x7FC00000), vmx__isnan(r)); }
++VMX_SIMD_INL __m128i vmx__nan2(__m128i r, __m128i x, __m128i y) {      /* vmx_vnan2: A, then B, else vmx_fix */
++    const __m128i q = _mm_set1_epi32(0x7FC00000);
++    r = vmx__fix(r);
++    r = _mm_blendv_epi8(r, _mm_or_si128(y, q), vmx__isnan(y));
++    return _mm_blendv_epi8(r, _mm_or_si128(x, q), vmx__isnan(x));
++}
++VMX_SIMD_INL __m128i vmx__nan1(__m128i r, __m128i y) {                 /* vmx_vnan1 */
++    r = vmx__fix(r);
++    return _mm_blendv_epi8(r, _mm_or_si128(y, _mm_set1_epi32(0x7FC00000)), vmx__isnan(y));
++}
++/* both operands +-0 (vmx_maxf/vmx_minf's zero rule: max is +0 unless both are -0, min is -0 if either is) */
++VMX_SIMD_INL __m128i vmx__zz(__m128i x, __m128i y) {
++    return _mm_cmpeq_epi32(_mm_and_si128(_mm_or_si128(x, y), _mm_set1_epi32(0x7FFFFFFF)), _mm_setzero_si128());
++}
++#define VMX_FBIN4(name, expr, flush_in) \
++VMX_SIMD_INL void name(VMX_D, VMX_A, VMX_B, uint32_t vscr) { const __m128i nj = vmx__nj(vscr); \
++    __m128i x = vmx__ld(a_), y = vmx__ld(b_); \
++    if (flush_in) { x = vmx__flush(x, nj); y = vmx__flush(y, nj); } \
++    const __m128i z = (expr); vmx__st(d_, vmx__flush(vmx__nan2(z, x, y), nj)); }
++VMX_FBIN4(vmx_vaddfp, VMX__SI(_mm_add_ps(VMX__PS(x), VMX__PS(y))), 1)
++VMX_FBIN4(vmx_vsubfp, VMX__SI(_mm_sub_ps(VMX__PS(x), VMX__PS(y))), 1)
++/* maxps(x, y) is x > y ? x : y and minps(x, y) is x < y ? x : y, as vmx_maxf/vmx_minf compare (NaN lanes are
++ * replaced by vmx__nan2 afterwards, two zeros by the rule above) */
++VMX_FBIN4(vmx_vmaxfp, _mm_blendv_epi8(VMX__SI(_mm_max_ps(VMX__PS(x), VMX__PS(y))), _mm_and_si128(x, y), vmx__zz(x, y)), 0)
++VMX_FBIN4(vmx_vminfp, _mm_blendv_epi8(VMX__SI(_mm_min_ps(VMX__PS(x), VMX__PS(y))), _mm_or_si128(x, y), vmx__zz(x, y)), 0)
++/* the lanes vmx_fmaf would hand to fmaf(), by fmaf() */
++VMX_SIMD_COLD __m128 vmx__fmaf_fix(__m128 r, int ok, __m128 x, __m128 z, __m128 y) {
++    float rr[4], xx[4], zz[4], yy[4];
++    _mm_storeu_ps(rr, r); _mm_storeu_ps(xx, x); _mm_storeu_ps(zz, z); _mm_storeu_ps(yy, y);
++    for (int i = 0; i < 4; i++) if (!(ok >> i & 1)) rr[i] = fmaf(xx[i], zz[i], yy[i]);
++    return _mm_loadu_ps(rr);
++}
++/* x*z + y in each lane, bit-identical to fmaf (and to vmx_fmaf) */
++VMX_SIMD_INL __m128 vmx__fmaf4(__m128 x, __m128 z, __m128 y) {
++#if defined(__FMA__)
++    return _mm_fmadd_ps(x, z, y);
++#else
++    const __m128d sl = _mm_add_pd(_mm_mul_pd(_mm_cvtps_pd(x), _mm_cvtps_pd(z)), _mm_cvtps_pd(y));
++    const __m128d sh = _mm_add_pd(_mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(x, x)), _mm_cvtps_pd(_mm_movehl_ps(z, z))),
++                                  _mm_cvtps_pd(_mm_movehl_ps(y, y)));
++    const __m128 r = _mm_movelh_ps(_mm_cvtpd_ps(sl), _mm_cvtpd_ps(sh));
++    /* the low and high 32 bits of the four double sums, in lane order */
++    const __m128i lo = VMX__SI(_mm_shuffle_ps(_mm_castpd_ps(sl), _mm_castpd_ps(sh), _MM_SHUFFLE(2, 0, 2, 0)));
++    const __m128i hi = VMX__SI(_mm_shuffle_ps(_mm_castpd_ps(sl), _mm_castpd_ps(sh), _MM_SHUFFLE(3, 1, 3, 1)));
++    const __m128i e = _mm_and_si128(_mm_srli_epi32(hi, 20), _mm_set1_epi32(0x7FF));
++    const __m128i inrange = _mm_and_si128(_mm_cmpgt_epi32(e, _mm_set1_epi32(1023 - 127)),      /* e - 897 < 254 */
++                                          _mm_cmpgt_epi32(_mm_set1_epi32(1023 + 128), e));
++    const __m128i mid = _mm_cmpeq_epi32(_mm_and_si128(lo, _mm_set1_epi32(0x1FFFFFFF)), _mm_set1_epi32(0x10000000));
++    const __m128i zero = _mm_cmpeq_epi32(_mm_or_si128(_mm_and_si128(hi, _mm_set1_epi32(0x7FFFFFFF)), lo),
++                                         _mm_setzero_si128());
++    const __m128i big = _mm_cmpgt_epi32(e, _mm_set1_epi32(1023 + 127));   /* |s| >= 2^128, an infinity or a NaN */
++    const int ok = _mm_movemask_ps(VMX__PS(_mm_or_si128(_mm_or_si128(_mm_andnot_si128(mid, inrange), zero), big)));
++    return ok == 0xF ? r : vmx__fmaf_fix(r, ok, x, z, y);
++#endif
++}
++VMX_SIMD_INL void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { const __m128i nj = vmx__nj(vscr);
++    const __m128i x = vmx__flush(vmx__ld(a_), nj), y = vmx__flush(vmx__ld(b_), nj), z = vmx__flush(vmx__ld(c_), nj);
++    vmx__st(d_, vmx__flush(vmx__fix(VMX__SI(vmx__fmaf4(VMX__PS(x), VMX__PS(z), VMX__PS(y)))), nj)); }
++VMX_SIMD_INL void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { const __m128i nj = vmx__nj(vscr);
++    const __m128i sg = _mm_set1_epi32((int)0x80000000u);
++    const __m128i x = vmx__flush(vmx__ld(a_), nj), y = vmx__flush(vmx__ld(b_), nj), z = vmx__flush(vmx__ld(c_), nj);
++    const __m128i s = VMX__SI(vmx__fmaf4(VMX__PS(x), VMX__PS(z), VMX__PS(_mm_xor_si128(y, sg))));   /* fmaf(x, z, -y) */
++    vmx__st(d_, vmx__flush(vmx__fix(_mm_xor_si128(s, sg)), nj)); }
++#define VMX_FUN4(name, expr) \
++VMX_SIMD_INL void name(VMX_D, VMX_B, uint32_t vscr) { const __m128i nj = vmx__nj(vscr); \
++    const __m128i y = vmx__flush(vmx__ld(b_), nj); const __m128 f = VMX__PS(y); \
++    vmx__st(d_, vmx__flush(vmx__nan1(VMX__SI(expr), y), nj)); }
++VMX_FUN4(vmx_vrefp, _mm_div_ps(_mm_set1_ps(1.0f), f))
++VMX_FUN4(vmx_vrsqrtefp, _mm_div_ps(_mm_set1_ps(1.0f), _mm_sqrt_ps(f)))
++#else
++VMX_INL void vmx_vaddfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { vmx_vaddfp_ref(d_, a_, b_, vscr); }
++VMX_INL void vmx_vsubfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { vmx_vsubfp_ref(d_, a_, b_, vscr); }
++VMX_INL void vmx_vmaxfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { vmx_vmaxfp_ref(d_, a_, b_, vscr); }
++VMX_INL void vmx_vminfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { vmx_vminfp_ref(d_, a_, b_, vscr); }
++VMX_INL void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { vmx_vmaddfp_ref(d_, a_, b_, c_, vscr); }
++VMX_INL void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { vmx_vnmsubfp_ref(d_, a_, b_, c_, vscr); }
++VMX_INL void vmx_vrefp(VMX_D, VMX_B, uint32_t vscr) { vmx_vrefp_ref(d_, b_, vscr); }
++VMX_INL void vmx_vrsqrtefp(VMX_D, VMX_B, uint32_t vscr) { vmx_vrsqrtefp_ref(d_, b_, vscr); }
++#endif
++
+ /* int <-> float with a 2^uimm scale. uimm is 5 bits, so 2^-uimm and 2^uimm are
+  * normal floats and the scaling is exact: the same results as ldexpf, without
+  * a libm call per lane (which also kept these helpers out of line). */
+diff --git a/tests/test_vmx_float_simd.c b/tests/test_vmx_float_simd.c
+new file mode 100644
+index 0000000..3a397a6
+--- /dev/null
++++ b/tests/test_vmx_float_simd.c
+@@ -0,0 +1,141 @@
++/* The four-lane VMX float helpers (runtime/ppu/ppu_vmx.h, SSE4.1) against their scalar forms (vmx_*_ref), every
++ * lane bit for bit, with VSCR[NJ] clear and set: vaddfp vsubfp vmaxfp vminfp vmaddfp vnmsubfp vrefp vrsqrtefp.
++ *  1. classes: 44 edge words (zeros, denormals, the normal range ends, ones, infinities, quiet and signalling NaNs
++ *     with payloads, values whose sums cancel or overflow); every pair (binary ops) and every triple (vmaddfp,
++ *     vnmsubfp) in lane 0, the other lanes drawn from the classes, so mixed lanes take the fallback together;
++ *  2. random: raw words; mid exponents; products made to cancel the addend (subnormal and zero results); exact
++ *     zero sums of every sign combination; products just under or over half an ulp of a normal or subnormal
++ *     addend (the double sum lands on a float rounding midpoint: the double path's one double-rounding case);
++ *  3. the destination aliasing each source.
++ * Build with -msse4.1 (the runtime's flag); with -mfma as well for the vfmadd form. Without SSE4.1 the helpers ARE
++ * the references and the test has nothing to compare.
++ *   test_vmx_float_simd [random cases per op, default 4000000] */
++#include <stdio.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include "../runtime/ppu/ppu_vmx.h"
++
++static uint64_t st = 0x2545F4914F6CDD1Dull;
++static uint32_t rnd(void) { st ^= st << 13; st ^= st >> 7; st ^= st << 17; return (uint32_t)(st >> 11); }
++
++static const uint32_t k_cls[] = {
++    0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u, 0x007FFFFFu, 0x807FFFFFu, 0x00400000u, 0x80123456u,
++    0x00800000u, 0x80800000u, 0x00800001u, 0x7F7FFFFFu, 0xFF7FFFFFu, 0x7F7FFFFEu, 0x3F800000u, 0xBF800000u,
++    0x3FC00000u, 0xBFC00000u, 0x3F800001u, 0x3F7FFFFFu, 0x33800000u, 0x34000000u, 0x4B000000u, 0x4B800001u,
++    0x7F800000u, 0xFF800000u, 0x7FC00000u, 0xFFC00000u, 0x7FC12345u, 0xFFFFFFFFu, 0x7F800001u, 0xFF812345u,
++    0x7FBFFFFFu, 0x1F800000u, 0x9F800000u, 0x5F800000u, 0xDF800000u, 0x26000000u, 0xA6000000u, 0x00000400u,
++    0x0C000000u, 0x8C000000u, 0x72800000u, 0xF2800000u,
++};
++#define NCLS ((int)(sizeof k_cls / sizeof k_cls[0]))
++
++typedef struct { uint8_t b[16]; } v128;
++static void put(v128* v, int i, uint32_t x) { vmx_sw(v->b, i, x); }
++
++static unsigned long long s_cases, s_bad;
++static void report(const char* op, uint32_t vscr, const v128* a, const v128* b, const v128* c,
++                   const v128* got, const v128* ref)
++{
++    if (s_bad++ < 12) {
++        printf("MISMATCH %s vscr=%08X\n", op, vscr);
++        for (int i = 0; i < 4; i++)
++            printf("  lane %d: a=%08X b=%08X c=%08X got=%08X ref=%08X\n", i, vmx_w(a->b, i), vmx_w(b->b, i),
++                   c ? vmx_w(c->b, i) : 0u, vmx_w(got->b, i), vmx_w(ref->b, i));
++    }
++}
++
++/* every op once on (a, b, c), both NJ states, and once with the destination aliasing each source */
++static void check(const v128* a, const v128* b, const v128* c)
++{
++    static const uint32_t vscrs[2] = { 0u, VMX_NJ };
++    for (int k = 0; k < 2; k++) {
++        const uint32_t vs = vscrs[k];
++        v128 g, r;
++#define BIN(op) do { vmx_##op(&g, a, b, vs); vmx_##op##_ref(&r, a, b, vs); s_cases++; \
++        if (memcmp(&g, &r, 16)) report(#op, vs, a, b, NULL, &g, &r); \
++        v128 t = *a; vmx_##op(&t, &t, b, vs); if (memcmp(&t, &r, 16)) report(#op " d=a", vs, a, b, NULL, &t, &r); \
++        t = *b; vmx_##op(&t, a, &t, vs); if (memcmp(&t, &r, 16)) report(#op " d=b", vs, a, b, NULL, &t, &r); } while (0)
++#define TER(op) do { vmx_##op(&g, a, b, c, vs); vmx_##op##_ref(&r, a, b, c, vs); s_cases++; \
++        if (memcmp(&g, &r, 16)) report(#op, vs, a, b, c, &g, &r); \
++        v128 t = *c; vmx_##op(&t, a, b, &t, vs); if (memcmp(&t, &r, 16)) report(#op " d=c", vs, a, b, c, &t, &r); } while (0)
++#define UN(op) do { vmx_##op(&g, b, vs); vmx_##op##_ref(&r, b, vs); s_cases++; \
++        if (memcmp(&g, &r, 16)) report(#op, vs, b, b, NULL, &g, &r); } while (0)
++        BIN(vaddfp); BIN(vsubfp); BIN(vmaxfp); BIN(vminfp);
++        TER(vmaddfp); TER(vnmsubfp);
++        UN(vrefp); UN(vrsqrtefp);
++    }
++}
++
++static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
++static float u2f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
++static uint32_t cls(void) { return k_cls[rnd() % NCLS]; }
++static uint32_t mid(void) { return (rnd() & 0x80000000u) | ((0x60u + rnd() % 0x40u) << 23) | (rnd() & 0x7FFFFFu); }
++
++int main(int argc, char** argv)
++{
++    const long count = argc > 1 ? atol(argv[1]) : 4000000L;
++#if !defined(__SSE4_1__) || defined(VMX_SCALAR_HELPERS)
++    (void)count;
++    printf("test_vmx_float_simd: no SSE4.1 forms in this build, nothing to compare\n");
++    return 0;
++#else
++    v128 a, b, c;
++    /* 1. class pairs and triples in lane 0 */
++    for (int i = 0; i < NCLS; i++)
++        for (int j = 0; j < NCLS; j++)
++            for (int k = 0; k < NCLS; k++) {
++                put(&a, 0, k_cls[i]); put(&b, 0, k_cls[j]); put(&c, 0, k_cls[k]);
++                for (int l = 1; l < 4; l++) { put(&a, l, cls()); put(&b, l, cls()); put(&c, l, cls()); }
++                check(&a, &b, &c);
++            }
++    const unsigned long long pass1 = s_cases;
++    /* 2. random */
++    for (long n = 0; n < count; n++) {
++        const int kind = (int)(n % 7);
++        for (int l = 0; l < 4; l++) {
++            uint32_t x, y, z;
++            switch (kind) {
++            case 0: x = rnd(); y = rnd(); z = rnd(); break;                     /* raw words */
++            case 1: x = mid(); y = mid(); z = mid(); break;                     /* normal range */
++            case 2: {                                                           /* x*z nearly -y: cancellation */
++                x = mid(); z = mid();
++                const float p = u2f(x) * u2f(z);
++                y = f2u(-p) ^ (rnd() & 7u);
++                break; }
++            case 3: {                                                           /* exact zero sums, all signs */
++                x = (rnd() & 1) ? (rnd() & 0x80000000u) : mid(); z = (rnd() & 1) ? (rnd() & 0x80000000u) : mid();
++                y = (rnd() & 1) ? (rnd() & 0x80000000u) : f2u(-(u2f(x) * u2f(z)));
++                break; }
++            case 4: {                                                           /* small results, NJ edge */
++                x = (rnd() & 0x80000000u) | ((0x20u + rnd() % 0x30u) << 23) | (rnd() & 0x7FFFFFu);
++                z = (rnd() & 0x80000000u) | ((0x20u + rnd() % 0x30u) << 23) | (rnd() & 0x7FFFFFu);
++                y = (rnd() & 1) ? (rnd() & 0x807FFFFFu) : (rnd() & 0x80000000u) | (rnd() % 0x01800000u);
++                break; }
++            case 5: {   /* x*z just under (or over) half an ulp of y, normal or subnormal y: the double sum lands on
++                         * y's float rounding midpoint, the one place the double path rounds twice */
++                const uint32_t ey = (rnd() & 1) ? rnd() % 40u : 0x60u + rnd() % 0x40u;
++                const int he = (ey ? (int)ey : 1) - 127 - 23 - 1;            /* log2 of half an ulp of y */
++                /* p = 2^he (1 - m^2 2^-46): with a small m the deviation from the midpoint sits below the 53 bits
++                 * the double sum keeps, so the sum rounds onto the midpoint itself */
++                const uint32_t m = (rnd() & 1) ? 1u + rnd() % 300u : 1u + rnd() % 0x3FFFFFu;
++                const int ex = he / 2, ez = he - ex;                           /* x = 2^ex (1 + m 2^-23) */
++                y = (rnd() & 0x80000000u) | (ey << 23) | (rnd() & 0x7FFFFFu) | (ey ? 0u : (rnd() & 0x400000u));
++                x = (rnd() & 0x80000000u) | ((uint32_t)(ex + 127) << 23) | m;
++                z = (rnd() & 0x80000000u) | ((uint32_t)(ez - 1 + 127) << 23) | (0x800000u - 2u * m);   /* 2^ez (1 - m 2^-23) */
++                break; }
++            default: x = cls(); y = rnd(); z = mid(); break;                    /* mixed */
++            }
++            put(&a, l, x); put(&b, l, y); put(&c, l, z);
++        }
++        check(&a, &b, &c);
++    }
++    printf("test_vmx_float_simd: %s: %llu class cases, %llu random cases (x8 ops/NJ states counted once each), %llu mismatches\n",
++#if defined(__FMA__)
++           "FMA form",
++#else
++           "double form",
++#endif
++           pass1, s_cases - pass1, s_bad);
++    return s_bad ? 1 : 0;
++#endif
++}

@@ -1,0 +1,222 @@
+From bcb1a6ce7a8c74dd2bf93168e8b1f98cf8d5c57c Mon Sep 17 00:00:00 2001
+From: integration <integration@local>
+Date: Sat, 28 Nov 2026 15:06:26 +0000
+Subject: [PATCH 10/15] renderer 9205-d3d12-shader-dump
+
+---
+ libs/video/rsx_d3d12_backend.c            | 37 ++++++++++
+ libs/video/tests/test_d3d12_shader_dump.c | 90 +++++++++++++++++++++++
+ tools/test_d3d12_shader_dump.py           | 49 ++++++++++++
+ 3 files changed, 176 insertions(+)
+ create mode 100644 libs/video/tests/test_d3d12_shader_dump.c
+ create mode 100644 tools/test_d3d12_shader_dump.py
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index bf3bfb9..a8df79d 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -3803,6 +3803,42 @@ static int guest_compile_cached(const char* src, size_t len, const char* target,
+     ReleaseSRWLockExclusive(&s_shc_lock);
+     return hit;
+ }
++/* 9205 (diagnostic): RSX_SHADER_DUMP=<folder> writes the source of every guest program that is compiled (not served by the 0065
++ * cache) to <folder>/<k1><k2>_<ps|vs>.hlsl and its compiled bytes to the same name .dxbc; k1/k2 are 0065's key (with 0072's
++ * level). Grouping the dumps by compiled bytes shows which source differences produce the same shader, i.e. why a filled
++ * cache still misses. Unset: nothing. Thread-safe (0071's workers compile too). */
++#define RSX_SHADER_DUMP_9205 1
++static int shader_dump_dir(char out[260])
++{
++    static volatile LONG state;   /* 0 = unread, 1 = reading, 2 = read */
++    static char dir[260]; static int on;
++    if (state != 2) {
++        if (InterlockedCompareExchange(&state, 1, 0) == 0) {
++            const char* e = getenv("RSX_SHADER_DUMP");
++            on = (e && *e && strlen(e) < sizeof dir - 48) ? 1 : 0;
++            if (on) { snprintf(dir, sizeof dir, "%s", e); CreateDirectoryA(dir, NULL); }
++            InterlockedExchange(&state, 2);
++        } else while (state != 2) YieldProcessor();
++    }
++    if (on) memcpy(out, dir, sizeof dir);
++    return on;
++}
++static void shader_dump(const char* src, size_t len, const char* target, ID3DBlob* blob)
++{
++    char dir[260];
++    if (!shader_dump_dir(dir)) return;
++    u64 k1 = 0, k2 = 0;
++    guest_keys(src, len, target, &k1, &k2);
++    char path[400];
++    snprintf(path, sizeof path, "%s/%016llx%016llx_%.2s.hlsl", dir, (unsigned long long)k1, (unsigned long long)k2, target);
++    FILE* f = fopen(path, "wb");
++    if (f) { fwrite(src, 1, len, f); fclose(f); }
++    if (blob) {
++        snprintf(path, sizeof path, "%s/%016llx%016llx_%.2s.dxbc", dir, (unsigned long long)k1, (unsigned long long)k2, target);
++        f = fopen(path, "wb");
++        if (f) { fwrite(blob->lpVtbl->GetBufferPointer(blob), 1, blob->lpVtbl->GetBufferSize(blob), f); fclose(f); }
++    }
++}
+ /* D3DCompile (entry "main", flags from guest_compile_flags) for a guest program, through the cache. */
+ static HRESULT guest_compile(const char* src, size_t len, const char* name, const char* target, ID3DBlob** out, ID3DBlob** err)
+ {
+@@ -3824,6 +3860,7 @@ static HRESULT guest_compile(const char* src, size_t len, const char* name, cons
+     }
+     ReleaseSRWLockExclusive(&s_shc_lock);
+     const HRESULT hr = D3DCompile(src, len, name, NULL, NULL, "main", target, guest_compile_flags(), 0, out, err);   /* 0072 */
++    shader_dump(src, len, target, SUCCEEDED(hr) ? *out : NULL);   /* 9205 */
+     AcquireSRWLockExclusive(&s_shc_lock);
+     s_shc_compiled++;
+     if (s_shc_on && SUCCEEDED(hr) && *out) {
+diff --git a/libs/video/tests/test_d3d12_shader_dump.c b/libs/video/tests/test_d3d12_shader_dump.c
+new file mode 100644
+index 0000000..5262129
+--- /dev/null
++++ b/libs/video/tests/test_d3d12_shader_dump.c
+@@ -0,0 +1,90 @@
++/* 9205: RSX_SHADER_DUMP in the default D3D12 backend, no device (D3DCompile only).
++ *   "dump" (RSX_SHADER_DUMP=shdump, D3D12_SHADER_CACHE on): two programs compiled -> two .hlsl files holding exactly their source
++ *          and two .dxbc files holding exactly their compiled bytes, named by 0065's key; the same program again is a cache hit
++ *          and writes nothing new.
++ *   "off"  (unset): a compile writes no dump folder.
++ * python3 tools/test_d3d12_shader_dump.py */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_d3d12_backend.c"
++
++u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
++static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); return 0; }
++unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
++u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
++int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
++void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
++u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory write"); }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 0; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
++                            else fprintf(stderr, "ok   %s\n", name); } while (0)
++
++static const char* A = "float4 main(float4 p : SV_Position) : SV_Target { return float4(p.x * 0.001, 0.5, 0.25, 1); }";
++static const char* B = "float4 main(float4 p : SV_Position) : SV_Target { return float4(0.1, p.y * 0.002, 0.25, 1); }";
++static ID3DBlob* comp(const char* src)
++{
++    ID3DBlob *b = NULL, *e = NULL;
++    guest_compile(src, strlen(src), "guest_fp", "ps_5_0", &b, &e);
++    if (e) e->lpVtbl->Release(e);
++    return b;
++}
++static int count_files(const char* pattern)
++{
++    WIN32_FIND_DATAA fd; int n = 0;
++    HANDLE h = FindFirstFileA(pattern, &fd);
++    if (h == INVALID_HANDLE_VALUE) return 0;
++    do n++; while (FindNextFileA(h, &fd));
++    FindClose(h);
++    return n;
++}
++static int file_equals(const char* path, const void* data, size_t len)
++{
++    FILE* f = fopen(path, "rb"); if (!f) return 0;
++    char* buf = (char*)malloc(len + 1); const size_t got = fread(buf, 1, len + 1, f); fclose(f);
++    const int same = got == len && memcmp(buf, data, len) == 0;
++    free(buf);
++    return same;
++}
++
++int main(int argc, char** argv)
++{
++    const char* mode = argc > 1 ? argv[1] : "dump";
++    _putenv("D3D12_SHADER_CACHE=shdump_cache.bin");
++    remove("shdump_cache.bin");
++    if (!strcmp(mode, "dump")) {
++        _putenv("RSX_SHADER_DUMP=shdump");
++        ID3DBlob* a = comp(A); ID3DBlob* b = comp(B);
++#ifdef RSX_SHADER_DUMP_9205
++        u64 k1, k2; char path[200];
++        guest_keys(A, strlen(A), "ps_5_0", &k1, &k2);
++        snprintf(path, sizeof path, "shdump/%016llx%016llx_ps.hlsl", (unsigned long long)k1, (unsigned long long)k2);
++        const int src_ok = file_equals(path, A, strlen(A));
++        snprintf(path, sizeof path, "shdump/%016llx%016llx_ps.dxbc", (unsigned long long)k1, (unsigned long long)k2);
++        const int bin_ok = a && file_equals(path, a->lpVtbl->GetBufferPointer(a), a->lpVtbl->GetBufferSize(a));
++        CHECK(src_ok && bin_ok, "program A: <key>_ps.hlsl is its source, <key>_ps.dxbc its compiled bytes");
++#endif
++        CHECK(count_files("shdump/*.hlsl") == 2 && count_files("shdump/*.dxbc") == 2, "two programs compiled: two sources, two binaries");
++        ID3DBlob* a2 = comp(A);
++        CHECK(s_shc_hits == 1 && count_files("shdump/*.hlsl") == 2, "the same program again is a cache hit and writes nothing new");
++        if (a) a->lpVtbl->Release(a); if (b) b->lpVtbl->Release(b); if (a2) a2->lpVtbl->Release(a2);
++    } else {
++        ID3DBlob* a = comp(A);
++        CHECK(a && GetFileAttributesA("shdump_off") == INVALID_FILE_ATTRIBUTES && count_files("shdump_off/*") == 0, "unset: no dump");
++        if (a) a->lpVtbl->Release(a);
++    }
++    shc_close();
++    remove("shdump_cache.bin");
++    fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++    return failures ? 1 : 0;
++}
+diff --git a/tools/test_d3d12_shader_dump.py b/tools/test_d3d12_shader_dump.py
+new file mode 100644
+index 0000000..a72928f
+--- /dev/null
++++ b/tools/test_d3d12_shader_dump.py
+@@ -0,0 +1,49 @@
++#!/usr/bin/env python3
++"""9205: RSX_SHADER_DUMP writes each compiled guest program's source and bytes, named by the 0065 key; no device (Windows).
++
++Builds libs/video/tests/test_d3d12_shader_dump.c (which includes rsx_d3d12_backend.c) with clang-cl and runs it: dump, off. Skips off Windows."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_d3d12_shader_dump.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc or "clang" not in cc.lower():
++        print("SKIP: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 0
++    with tempfile.TemporaryDirectory(prefix="d3d12-shader-dump-") as tmp:
++        exe = Path(tmp) / "test_d3d12_shader_dump.exe"
++        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
++               "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
++               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
++               "user32.lib", "gdi32.lib", "ole32.lib"]
++        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        for args in (["dump"], ["off"]):
++            run = subprocess.run([str(exe), *args], cwd=tmp, capture_output=True, text=True, timeout=120)
++            sys.stderr.write(run.stderr)
++            last = (run.stderr.strip().splitlines() or [""])[-1]
++            if run.returncode:
++                print("FAIL", args, last)
++                return 1
++            print("PASS shader dump", args, last)
++        return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,202 @@
+From 26490ad04339b884101d1d1fb88990e90ef33c98 Mon Sep 17 00:00:00 2001
+From: integration <integration@localhost>
+Date: Sat, 28 Nov 2026 16:08:34 +0000
+Subject: [PATCH 13/15] ppu-nan 0120-ppu-vscr-nj-default (sha 06d8c967)
+
+---
+ CMakeLists.txt                |  9 +++++
+ libs/spurs/cellFiber.c        |  1 +
+ runtime/ppu/ppu_context.h     | 22 +++++++++++
+ runtime/ppu/ppu_loader.cpp    |  9 +++++
+ tests/test_ppu_vscr_default.c | 70 +++++++++++++++++++++++++++++++++++
+ 5 files changed, 111 insertions(+)
+ create mode 100644 tests/test_ppu_vscr_default.c
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f0a6fcb..dcad60d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -602,6 +602,15 @@ if(PS3RECOMP_BUILD_TESTS)
+         "${CMAKE_CURRENT_SOURCE_DIR}/libs/video")
+     add_test(NAME rsx_fence_wait COMMAND test_rsx_fence_wait)
+ 
++    # A PPU context starts in VSCR non-Java mode (NJ = 1), and the guarded vector
++    # normalise idiom then zeroes a tiny vector instead of making (-inf, NaN, NaN).
++    add_executable(test_ppu_vscr_default tests/test_ppu_vscr_default.c)
++    target_compile_options(test_ppu_vscr_default PRIVATE -UNDEBUG)
++    if(NOT WIN32)
++        target_link_libraries(test_ppu_vscr_default PRIVATE m)
++    endif()
++    add_test(NAME ppu_vscr_default COMMAND test_ppu_vscr_default)
++
+     # vmx_fmaf (fused multiply-add without a libm call per lane) against fmaf.
+     # Without -mfma it takes the double-rounding path; with it, the builtin.
+     add_executable(test_vmx_fmaf tests/test_vmx_fmaf.c)
+diff --git a/libs/spurs/cellFiber.c b/libs/spurs/cellFiber.c
+index 2167d5d..10274a9 100644
+--- a/libs/spurs/cellFiber.c
++++ b/libs/spurs/cellFiber.c
+@@ -300,6 +300,7 @@ static void fiber_leave(Fiber* f)
+ static void fiber_body(Fiber* f)
+ {
+     f->ctx.gpr[1] = (f->stack_ea + f->stack_size - FIBER_STACK_TOP_PAD) & ~0xFull;
++    f->ctx.vscr   = PPU_VSCR_DEFAULT;   /* calloc'd: start in NJ mode like a thread (0120) */
+     f->ctx.gpr[3] = f->arg;
+     f->ctx.cia    = f->opd;
+     if (g_ppu_thread_entry_trampoline)
+diff --git a/runtime/ppu/ppu_context.h b/runtime/ppu/ppu_context.h
+index 4199c58..cf085b3 100644
+--- a/runtime/ppu/ppu_context.h
++++ b/runtime/ppu/ppu_context.h
+@@ -103,9 +103,31 @@ typedef struct ppu_context {
+ /* ---------------------------------------------------------------------------
+  * Initialization
+  * -----------------------------------------------------------------------*/
++/* VSCR a PPU thread starts with: NJ (non-Java mode) set, SAT clear.
++ *
++ * NJ = 1 makes VMX float instructions flush denormal inputs and results to
++ * zero (sign kept); ppu_vmx.h honours it on every float helper. A context
++ * that started at 0 ran every title in Java/IEEE mode. RPCS3, the reference
++ * for console behaviour here, starts PPU threads with nj = true (PPUThread.h)
++ * and flushes denormal VMX results by default (PR #8617; Naughty Dog titles
++ * showed camera distortion and black screens without it, issue #6296). No
++ * console measurement of the reset value was found. The difference is
++ * not cosmetic. Compiler-generated vector length/normalise code takes
++ * len2 = dot(v,v), y = vrsqrtefp(len2) plus a Newton step, and selects the
++ * result only where len2 > 0. For |v| between ~3.7e-23 and ~5.4e-20 len2 is a
++ * single denormal: with NJ it flushes to 0 and the guard picks the default;
++ * without NJ the guard passes, y*y overflows and (x,0,0) normalises to
++ * (-inf, NaN, NaN, NaN), and a guarded length comes out -inf. Warhawk's
++ * contact friction step (guest 0x004791C0) turned a hero velocity of ~1e-20
++ * into (-inf, NaN, NaN, NaN) that way and hung its aim line-of-sight walk
++ * (integration run 175, patch 0120). A title that
++ * wants Java mode says so with mtvscr, which the lifter emits. */
++#define PPU_VSCR_DEFAULT 0x00010000u
++
+ static inline void ppu_context_init(ppu_context* ctx)
+ {
+     memset(ctx, 0, sizeof(*ctx));
++    ctx->vscr = PPU_VSCR_DEFAULT;
+     /* r1 (stack pointer) gets set during thread creation.
+      * r2 (TOC) gets set from the ELF entry descriptor.
+      * r13 (SDA base) gets set from the module loader. */
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index 341b710..2896108 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -35,6 +35,11 @@
+ #include "ppu_tls.h"   /* PPU_THREAD_LOCAL, without a second ppu_context */
+ #define PPU_NO_INLINE_LOADS   /* this file defines the out-of-line accessors */
+ #include "ppu_recomp.h"
++/* ppu_recomp.h is the lifter's copy of the context and does not carry runtime
++ * ppu_context.h's constants: the VSCR a guest context starts with (NJ set; why: 0120). */
++#ifndef PPU_VSCR_DEFAULT
++#define PPU_VSCR_DEFAULT 0x00010000u
++#endif
+ #include "../spu/spu_coh_bitmap.h"   /* spu_coh_line_reserved, for the stores */
+ #include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE timeline */
+ #include "ps3emu/milestone.h"   /* ps3_ms / ps3_msf -- boot milestone log */     /* ppu_context, func decls, ppu_recomp_register */
+@@ -4144,6 +4149,7 @@ extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
+ 
+     ppu_context ctx;
+     memset(&ctx, 0, sizeof(ctx));
++    ctx.vscr = PPU_VSCR_DEFAULT;   /* NJ: RPCS3's PPU thread default (0120) */
+     ctx.gpr[1]  = ppu_cb_stack_sp(g_active_ctx);   /* per host thread, see above */
+     ctx.gpr[2]  = toc;
+     ctx.gpr[3]  = a0; ctx.gpr[4] = a1; ctx.gpr[5] = a2; ctx.gpr[6] = a3;
+@@ -4198,6 +4204,7 @@ extern "C" int ppu_guest_call_ct_checked(uint32_t code, uint32_t toc,
+ 
+     ppu_context ctx;
+     memset(&ctx, 0, sizeof(ctx));
++    ctx.vscr = PPU_VSCR_DEFAULT;   /* NJ: RPCS3's PPU thread default (0120) */
+     ctx.gpr[1]  = ppu_cb_stack_sp(g_active_ctx);   /* per host thread, see above */
+     ctx.gpr[2]  = toc;
+     ctx.gpr[3]  = a0; ctx.gpr[4] = a1; ctx.gpr[5] = a2; ctx.gpr[6] = a3;
+@@ -4263,6 +4270,8 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
+ 
+     ppu_context ctx;
+     memset(&ctx, 0, sizeof(ctx));
++    ctx.vscr = PPU_VSCR_DEFAULT;   /* NJ: RPCS3's PPU thread default (0120) */
++    fprintf(stderr, "[ppu] main context VSCR 0x%08X (NJ = non-Java mode, 0120)\n", (unsigned)ctx.vscr);
+     ctx.gpr[1] = stack_top;   /* stack pointer */
+     ctx.gpr[2] = toc;         /* TOC base (r2) */
+ 
+diff --git a/tests/test_ppu_vscr_default.c b/tests/test_ppu_vscr_default.c
+new file mode 100644
+index 0000000..d82d127
+--- /dev/null
++++ b/tests/test_ppu_vscr_default.c
+@@ -0,0 +1,70 @@
++/* A PPU context starts with VSCR[NJ] = 1, and the vector length/normalise idiom compilers emit for
++ * PPU code then guards a tiny vector the way the console does (patch 0120).
++ *
++ * The idiom, one ppu_vmx.h helper per instruction:
++ *   len2 = dot(v,v); y0 = vrsqrtefp(len2); y1 = y0 + 0.5*y0*(1 - len2*y0*y0);
++ *   n = vsel(0, v*y1, vcmpgtfp(len2, 0))
++ * For v = (1e-20, 0, 0, 0) len2 is a single denormal. NJ = 1 flushes it, the compare fails and n = 0.
++ * NJ = 0 keeps it, y0*y0 overflows and n = (-inf, NaN, NaN, NaN) -- the vector that hung Warhawk's
++ * aim line-of-sight walk (integration run 175). Exit 0 = pass. */
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include "../runtime/ppu/ppu_vmx.h"
++#include "../runtime/ppu/ppu_context.h"
++
++typedef struct { uint8_t b[16]; } V;
++
++static V vf(float x, float y, float z, float w)
++{
++    V v; float f[4]; f[0] = x; f[1] = y; f[2] = z; f[3] = w;
++    for (int i = 0; i < 4; i++) { uint32_t u; memcpy(&u, &f[i], 4); vmx_sw(v.b, i, u); }
++    return v;
++}
++static V rot(V a, int sh) { uint8_t t[32]; memcpy(t, a.b, 16); memcpy(t + 16, a.b, 16); V d; memcpy(d.b, t + sh, 16); return d; }
++static V splat0(V a) { V d; for (int i = 0; i < 4; i++) memcpy(d.b + 4 * i, a.b, 4); return d; }
++static V sel(V a, V b, V c) { V d; for (int i = 0; i < 16; i++) d.b[i] = (uint8_t)((a.b[i] & ~c.b[i]) | (b.b[i] & c.b[i])); return d; }
++
++static V normalise(V v, uint32_t vscr)
++{
++    V zero = vf(0, 0, 0, 0), one = vf(1, 1, 1, 1), half = vf(0.5f, 0.5f, 0.5f, 0.5f);
++    V sq, r1, r2, s, len2, y0, mask, y0sq, y0h, t, y1, n;
++    vmx_vmaddfp(&sq, &v, &zero, &v, vscr);
++    r1 = rot(sq, 4); r2 = rot(sq, 8);
++    vmx_vaddfp(&s, &sq, &r1, vscr);
++    vmx_vaddfp(&s, &s, &r2, vscr);
++    len2 = splat0(s);
++    vmx_vrsqrtefp(&y0, &len2, vscr);
++    (void)vmx_vcmpgtfp(&mask, &len2, &zero);
++    vmx_vmaddfp(&y0sq, &y0, &zero, &y0, vscr);
++    vmx_vmaddfp(&y0h, &y0, &zero, &half, vscr);
++    vmx_vnmsubfp(&t, &len2, &one, &y0sq, vscr);
++    vmx_vmaddfp(&y1, &t, &y0, &y0h, vscr);
++    vmx_vmaddfp(&n, &v, &zero, &y1, vscr);
++    return sel(zero, n, mask);
++}
++
++int main(void)
++{
++    int fails = 0;
++    ppu_context ctx;
++    ppu_context_init(&ctx);
++    if (ctx.vscr != 0x00010000u) { printf("FAIL: ppu_context_init vscr = 0x%08X, want 0x00010000 (NJ)\n", ctx.vscr); fails++; }
++
++    V bad = normalise(vf(1e-20f, 0, 0, 0), 0);          /* Java mode: the run-175 vector */
++    if (!(vmx_w(bad.b, 0) == 0xFF800000u && vmx_w(bad.b, 1) == 0x7FC00000u)) {
++        printf("FAIL: Java-mode normalise no longer gives FF800000 7FC00000 ...: %08X %08X\n", vmx_w(bad.b, 0), vmx_w(bad.b, 1));
++        fails++;   /* the helpers changed under the test; re-derive it */
++    }
++    const float xs[4] = {1e-20f, 5e-21f, 1e-22f, 4e-20f};
++    for (int k = 0; k < 4; k++) {
++        V n = normalise(vf(xs[k], 0, 0, 0), ctx.vscr);
++        for (int i = 0; i < 4; i++)
++            if (vmx_w(n.b, i) != 0) { printf("FAIL: x=%g lane %d = %08X with the default VSCR, want 0\n", xs[k], i, vmx_w(n.b, i)); fails++; }
++    }
++    V a = normalise(vf(3, -4, 12, 0), 0), b = normalise(vf(3, -4, 12, 0), ctx.vscr);
++    if (memcmp(&a, &b, sizeof a) != 0) { printf("FAIL: an ordinary vector differs between Java and non-Java mode\n"); fails++; }
++
++    printf(fails ? "test_ppu_vscr_default: FAIL (%d)\n" : "test_ppu_vscr_default: PASS\n", fails);
++    return fails ? 1 : 0;
++}
+-- 
+2.54.0.windows.1
+

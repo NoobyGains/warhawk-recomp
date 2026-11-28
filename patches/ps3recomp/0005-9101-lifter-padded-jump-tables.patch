@@ -1,0 +1,73 @@
+From 715a74a485b6809e71ff8f6139c86a66ec5f7c4f Mon Sep 17 00:00:00 2001
+From: integration <integration@local>
+Date: Sat, 28 Nov 2026 12:49:34 +0000
+Subject: [PATCH 05/15] 9101 lifter padded jump tables
+
+---
+ tools/ppu_lifter.py          |  7 +++++++
+ tools/test_ppu_jumptables.py | 24 ++++++++++++++++++++++++
+ 2 files changed, 31 insertions(+)
+
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index 6a6d9d9..fb79674 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -4472,6 +4472,13 @@ def discover_jump_tables(all_insns, read_u32, toc, text_lo, text_hi, func_starts
+             # terminator.
+             while k > 0:
+                 j = _bisect.bisect_left(_addrs, func_starts[k])
++                # Alignment padding belongs to the preceding function. Skip it
++                # before deciding whether this start follows a real transfer.
++                # Otherwise padded functions can make the scan cross several
++                # prologues and hide this switch's TOC-relative table base.
++                while j > 0 and (all_insns[j - 1].mnemonic in ('nop', 'lnop')
++                                 or all_insns[j - 1].mnemonic.startswith('.')):
++                    j -= 1
+                 if j == 0 or all_insns[j - 1].mnemonic in ('b', 'blr', 'bctr', 'ba'):
+                     break
+                 k -= 1
+diff --git a/tools/test_ppu_jumptables.py b/tools/test_ppu_jumptables.py
+index 64ed245..b0f7c28 100644
+--- a/tools/test_ppu_jumptables.py
++++ b/tools/test_ppu_jumptables.py
+@@ -296,6 +296,29 @@ def test_base_before_fallthrough_split():
+           [0x11100, 0x11200])
+ 
+ 
++def test_padded_start_before_backward_tail_call():
++    """A NOP after the prior function's return must not erase this start.
++
++    Without skipping that padding, the base search starts in the prior
++    function. The backward tail call then appears to stay inside the scan
++    range, so its dead epilogue's stack restore hides r30's TOC load.
++    """
++    mid, table = 0x200800, 0x11000
++    mem = {TOC + 8: mid, mid - 16: table,
++           table: 0x100, table + 4: 0x200, table + 8: 0xFFFFFFFF}
++    previous = [w_li(30, 0), w_li(4, 0), w_blr(), 0x60000000]
++    current = [w_lwz(30, 2, 8), w_cmplwi(0, 3, 2), w_bc(4, 1, 12),
++               w_ld(30, 1, 0), w_b(-0x30),
++               w_lwz(11, 30, -16), w_slwi(9, 3, 2), w_lwzx(0, 9, 11),
++               w_add(0, 0, 11), w_mtctr(0), w_bctr()]
++    insns = decode_all(previous + previous + current)
++    starts = [TEXT_LO, TEXT_LO + 16, TEXT_LO + 32]
++    tables = discover_jump_tables(insns, lambda a: mem.get(a & 0xFFFFFFFF),
++                                  [TOC], TEXT_LO, TEXT_HI, func_starts=starts)
++    check("padded start before backward tail call", tables.get(insns[-1].addr),
++          [0x11100, 0x11200])
++
++
+ def test_multi_toc_prefers_targets_near_the_dispatcher():
+     """Multi-TOC: the wrong TOC decodes MORE valid targets, but far away.
+ 
+@@ -366,6 +389,7 @@ def main() -> int:
+     test_two_level_base_past_early_return()
+     test_two_level_base_past_tail_call()
+     test_base_before_fallthrough_split()
++    test_padded_start_before_backward_tail_call()
+     test_const_base_no_table()
+     test_const_base_needs_constant()
+     test_multi_toc_prefers_targets_near_the_dispatcher()
+-- 
+2.54.0.windows.1
+

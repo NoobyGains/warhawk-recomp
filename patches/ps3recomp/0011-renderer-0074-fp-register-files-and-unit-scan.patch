@@ -1,0 +1,225 @@
+From b1d61b51ab3058a531626a11cff2769029ee5f06 Mon Sep 17 00:00:00 2001
+From: integration <integration@local>
+Date: Sat, 28 Nov 2026 15:06:26 +0000
+Subject: [PATCH 11/15] renderer 0074-fp-register-files-and-unit-scan
+
+---
+ libs/video/rsx_fp_decompiler.c                | 17 ++--
+ .../tests/test_d3d12_fp_compile_faults.c      | 82 +++++++++++++++++++
+ tools/test_d3d12_fp_compile_faults.py         | 49 +++++++++++
+ 3 files changed, 141 insertions(+), 7 deletions(-)
+ create mode 100644 libs/video/tests/test_d3d12_fp_compile_faults.c
+ create mode 100644 tools/test_d3d12_fp_compile_faults.py
+
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+index a683162..21c04f8 100644
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -506,7 +506,10 @@ u32 rsx_fp_texture_units(const u8* ucode, u32 max_bytes)
+             op == OP_TEXBEM || op == OP_TXPBEM))
+             units |= 1u << ((w0 >> FP_TEX_UNIT_SHIFT) & 15u);
+         off += 16;
+-        if (!(w2 & FP_BRANCH) && ((w1 & 3u) == 2 || (w2 & 3u) == 2 || (w3 & 3u) == 2))
++        /* 0074: the walk rule of the body, rsx_fp_collect_constants and rsx_fp_extract_consts: any CONST source type
++         * consumes the next 16 bytes, branch or not. Skipping only after non-branches read another instruction stream
++         * after such a branch, missed the unit, and left _rsx_shadowN() without its helper (X3004). */
++        if (fp_instruction_has_constant(w1, w2, w3))
+             off += 16;
+         if (w0 & FP_END) break;
+     }
+@@ -574,7 +577,7 @@ u32 rsx_fp_texture_gamma_units(const u8* ucode, u32 max_bytes,
+              op == OP_TXD || op == OP_TEXBEM || op == OP_TXPBEM))
+             units |= 1u << unit;
+         off += 16;
+-        if (!(w2 & FP_BRANCH) && ((w1 & 3u) == 2 || (w2 & 3u) == 2 || (w3 & 3u) == 2)) off += 16;
++        if (fp_instruction_has_constant(w1, w2, w3)) off += 16;   /* 0074: the body's walk rule */
+         if (w0 & FP_END) return units;
+     }
+     return 0;
+@@ -613,7 +616,7 @@ u32 rsx_fp_texture_expand_units(const u8* ucode, u32 max_bytes,
+             (op == OP_TEX || op == OP_TXP || op == OP_TXB || op == OP_TXL))
+             units |= 1u << unit;
+         off += 16;
+-        if (!(w2 & FP_BRANCH) && ((w1 & 3u) == 2 || (w2 & 3u) == 2 || (w3 & 3u) == 2)) off += 16;
++        if (fp_instruction_has_constant(w1, w2, w3)) off += 16;   /* 0074: the body's walk rule */
+         if (w0 & FP_END) return units;
+     }
+     return 0;
+@@ -634,7 +637,7 @@ u32 rsx_fp_texture_bx2_units(const u8* ucode, u32 max_bytes)
+             (op == OP_TEX || op == OP_TXP || op == OP_TXB || op == OP_TXL))
+             units |= 1u << unit;
+         off += 16;
+-        if (!(w2 & FP_BRANCH) && ((w1 & 3u) == 2 || (w2 & 3u) == 2 || (w3 & 3u) == 2)) off += 16;
++        if (fp_instruction_has_constant(w1, w2, w3)) off += 16;   /* 0074: the body's walk rule */
+         if (w0 & FP_END) return units;
+     }
+     return 0;
+@@ -703,11 +706,11 @@ static int rsx_fp_decompile_internal(
+     out[0] = '\0';
+     int uses_pack = 0;   /* a pack or unpack opcode was decoded: the preamble gets its helpers */
+     out_puts(&o,
+-        "    float4 r[48]; float4 h[48];\n"
++        "    float4 r[64]; float4 h[64];\n"   /* 0074: a register index is 6 bits (0-63); 48 gave X3504 */
+         /* Fully initialise both register files: RSX programs routinely read a
+          * register lane before writing it (the hardware reads undefined), but
+          * HLSL rejects use-before-init (error X4000). Zero everything. */
+-        "    [unroll] for (int _i = 0; _i < 48; _i++) { r[_i] = (float4)0; h[_i] = (float4)0; }\n"
++        "    [unroll] for (int _i = 0; _i < 64; _i++) { r[_i] = (float4)0; h[_i] = (float4)0; }\n"
+         /* Condition-code registers for exec_if predication / set_cond. Reset
+          * to 0 (NV40 CC power-up state). Dead in non-predicated programs. */
+         "    float4 cc0 = (float4)0; float4 cc1 = (float4)0;\n");
+@@ -926,7 +929,7 @@ static int rsx_fp_decompile_internal(
+             const unsigned idx = (unsigned)strtoul(dbg_reg + 1, NULL, 10);
+             char line[96];
+             snprintf(line, sizeof line, "    _rsx_dbg = (float4)((%c[%u])%s);\n",
+-                     dbg_reg[0], idx < 48u ? idx : 0u, dot ? dot : "");
++                     dbg_reg[0], idx < 64u ? idx : 0u, dot ? dot : "");
+             out_puts(&o, line);
+             dbg_done = 1;
+         }
+diff --git a/libs/video/tests/test_d3d12_fp_compile_faults.c b/libs/video/tests/test_d3d12_fp_compile_faults.c
+new file mode 100644
+index 0000000..dc3ca23
+--- /dev/null
++++ b/libs/video/tests/test_d3d12_fp_compile_faults.c
+@@ -0,0 +1,82 @@
++/* 0074: two fragment-program decompiler faults that made guest programs fail D3DCompile (runs 170/171), with the decompiler the
++ * D3D12 backend uses (buffered form) and the real compiler, no device.
++ *   1. A program that writes and reads temp register 50 (a 6-bit index): compiles (with r[48] / h[48] it was X3504 "array index
++ *      out of bounds", as for fp 0x0082CD01 / 0x0082D981).
++ *   2. A program whose IFE word has a CONST source type (the body walk then takes the next 16 bytes as an inline constant) and
++ *      which then samples depth-compare unit 11: rsx_fp_texture_units sees unit 11, the _rsx_shadow11 helper is emitted and the
++ *      program compiles (it was X3004 "undeclared identifier '_rsx_shadow11'", as for fp 0x00719481 / 0x00819481: the unit
++ *      scanner skipped the constant only after non-branches and read the TEX as part of a constant).
++ * Both build and FAIL on a tree without 0074. python3 tools/test_d3d12_fp_compile_faults.py */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include "../rsx_d3d12_backend.c"
++#include "../rsx_test_programs.h"
++
++u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
++static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
++CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
++u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); return 0; }
++unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
++int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
++u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
++u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset; }
++u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
++int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
++u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
++void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
++u32 gcm_io_offset_to_ea(u32 offset) { (void)offset; no_guest("IO map"); return 0; }
++void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory write"); }
++void ps3_ms(const char* key) { (void)key; }
++unsigned long long ps3_ms_now(void) { return 0; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
++                            else fprintf(stderr, "ok   %s\n", name); } while (0)
++
++static char hlsl[RSX_FP_HLSL_BUFFER_SIZE];
++static int compile_ps(const char* what)
++{
++    ID3DBlob *b = NULL, *e = NULL;
++    const HRESULT hr = D3DCompile(hlsl, strlen(hlsl), "guest_fp", NULL, NULL, "main", "ps_5_0", 0, 0, &b, &e);
++    if (FAILED(hr)) fprintf(stderr, "     %s: %s\n", what, e ? (const char*)e->lpVtbl->GetBufferPointer(e) : "?");
++    if (b) b->lpVtbl->Release(b);
++    if (e) e->lpVtbl->Release(e);
++    return SUCCEEDED(hr);
++}
++
++int main(void)
++{
++    static u8 prog[256];
++    /* 1. MOV r50, COL0 ; MOV r0, r50 (END) */
++    memset(prog, 0, sizeof prog);
++    rsx_test_fp_instr(prog + 0, RSX_TEST_FP_OPC(RSX_TEST_FP_OP_MOV) | RSX_TEST_FP_MASK_XYZW | RSX_TEST_FP_OUTREG(50) |
++                                RSX_TEST_FP_INSRC_COL0, RSX_TEST_FP_SRC_INPUT | RSX_TEST_FP_SWZ_IDENT);
++    rsx_test_fp_instr(prog + 16, RSX_TEST_FP_OPC(RSX_TEST_FP_OP_MOV) | RSX_TEST_FP_MASK_XYZW | RSX_TEST_FP_OUTREG(0) |
++                                 RSX_TEST_FP_END, (50u << 2) | RSX_TEST_FP_SWZ_IDENT);   /* source: temp r50 */
++    int n = rsx_fp_decompile_buffered_shadow_color_expand_vol_ex(prog, sizeof prog, 0, 0, 0, NULL, NULL, NULL, hlsl, sizeof hlsl, NULL);
++    CHECK(n > 0 && strstr(hlsl, "r[50]"), "temp register 50: decompiled, text uses r[50]");
++    CHECK(n > 0 && compile_ps("register 50"), "temp register 50: D3DCompile accepts it (no X3504)");
++
++    /* 2. IFE (unconditional, end after the TEX) whose SRC0 word reads CONST ; 16 bytes the body walk takes as its constant,
++     *    shaped like a non-branch MOV with a CONST source ; TEX r0, TC0, unit 11 (END) */
++    memset(prog, 0, sizeof prog);
++    rsx_test_fp_put_word(prog + 0, RSX_TEST_FP_OPC(0x02));                                    /* IFE */
++    rsx_test_fp_put_word(prog + 4, (7u << 18) | (2u << 0));                                  /* exec always; src0 type CONST */
++    rsx_test_fp_put_word(prog + 8, (1u << 31) | 12u);                                        /* branch; else at word 12 */
++    rsx_test_fp_put_word(prog + 12, 12u);                                                    /* end at word 12 (byte 48) */
++    rsx_test_fp_instr(prog + 16, RSX_TEST_FP_OPC(RSX_TEST_FP_OP_MOV) | RSX_TEST_FP_MASK_XYZW, 2u /* CONST */ | RSX_TEST_FP_SWZ_IDENT);
++    rsx_test_fp_tex_r0_tc0(prog + 32, 11);
++    rsx_fp_shadow_desc shd[16];
++    memset(shd, 0, sizeof shd);
++    shd[11].enabled = 1; shd[11].func = 1; shd[11].linear = 0; shd[11].unnormalized = 0;
++    const u32 units = rsx_fp_texture_units(prog, sizeof prog);
++    CHECK((units >> 11) & 1u, "rsx_fp_texture_units sees unit 11 after the IFE whose word reads CONST");
++    n = rsx_fp_decompile_buffered_shadow_color_expand_vol_ex(prog, sizeof prog, 0, 0, 0, shd, NULL, NULL, hlsl, sizeof hlsl, NULL);
++    CHECK(n > 0 && strstr(hlsl, "_rsx_shadow11(") && strstr(hlsl, "float4 _rsx_shadow11(float3 coordinate)"),
++          "the body's _rsx_shadow11() has its helper");
++    CHECK(n > 0 && compile_ps("shadow unit 11"), "D3DCompile accepts it (no X3004)");
++
++    fprintf(stderr, "%s (%d/%d)\n", failures ? "FAIL" : "PASS", checks - failures, checks);
++    return failures ? 1 : 0;
++}
+diff --git a/tools/test_d3d12_fp_compile_faults.py b/tools/test_d3d12_fp_compile_faults.py
+new file mode 100644
+index 0000000..3d6d163
+--- /dev/null
++++ b/tools/test_d3d12_fp_compile_faults.py
+@@ -0,0 +1,49 @@
++#!/usr/bin/env python3
++"""0074: fragment programs that failed D3DCompile in runs 170/171 (register index 50: X3504; a depth-compare unit after an IFE whose word reads CONST: X3004), decompiler + real compiler, no device (Windows).
++
++Builds libs/video/tests/test_d3d12_fp_compile_faults.c (which includes rsx_d3d12_backend.c) with clang-cl and runs it. Skips off Windows."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCES = ["libs/video/tests/test_d3d12_fp_compile_faults.c"] + ["libs/video/" + n + ".c" for n in (
++    "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
++    "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
++
++
++def main():
++    if os.name != "nt":
++        print("SKIP: D3D12 needs Windows")
++        return 0
++    cc = shutil.which(os.environ.get("CC", "clang-cl"))
++    if not cc or "clang" not in cc.lower():
++        print("SKIP: clang-cl is required (run from an x64 MSVC developer environment)")
++        return 0
++    with tempfile.TemporaryDirectory(prefix="d3d12-fp-faults-") as tmp:
++        exe = Path(tmp) / "test_d3d12_fp_compile_faults.exe"
++        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
++               "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
++               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
++               "user32.lib", "gdi32.lib", "ole32.lib"]
++        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
++        if r.returncode:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-6000:])
++            return 1
++        for args in ([],):
++            run = subprocess.run([str(exe), *args], cwd=tmp, capture_output=True, text=True, timeout=120)
++            sys.stderr.write(run.stderr)
++            last = (run.stderr.strip().splitlines() or [""])[-1]
++            if run.returncode:
++                print("FAIL", args, last)
++                return 1
++            print("PASS fp compile faults", last)
++        return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+-- 
+2.54.0.windows.1
+

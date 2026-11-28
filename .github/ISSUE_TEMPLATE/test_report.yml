@@ -1,0 +1,88 @@
+name: Test report
+description: You built and ran the port on your hardware. Tell us how it went, good or bad.
+title: "[test] "
+labels: ["test report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Reports from hardware other than the project's RTX 5090 are especially useful: AMD and Intel GPUs, laptops, older CPUs, other controllers. Never attach game files.
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Before you file
+      options:
+        - label: I tested with my own legally owned copy of the game.
+          required: true
+        - label: This report contains no game files or anything generated from them.
+          required: true
+  - type: input
+    id: build
+    attributes:
+      label: Build
+      description: SHA-256 from BUILD.txt or of WarhawkRecomp.exe (first 12 characters).
+    validations:
+      required: true
+  - type: input
+    id: pending
+    attributes:
+      label: Pending patches you added
+      description: Any patches from patches/pending/ you applied, or "none".
+      placeholder: none
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU, driver, CPU and RAM
+    validations:
+      required: true
+  - type: input
+    id: played
+    attributes:
+      label: What you played
+      placeholder: Training; or Local Games, Island Outpost, Team Death Match, 2 players, 10 minutes
+    validations:
+      required: true
+  - type: dropdown
+    id: controllers
+    attributes:
+      label: Controllers
+      options:
+        - Keyboard only
+        - One controller
+        - Two controllers
+        - Three or four controllers
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      options:
+        - Played as expected
+        - Played, with visible or audible faults
+        - Crashed or froze
+        - Did not start
+    validations:
+      required: true
+  - type: input
+    id: fps
+    attributes:
+      label: Frame rate
+      description: The FPS shown in the window title during play.
+      placeholder: about 30
+  - type: textarea
+    id: notes
+    attributes:
+      label: What you noticed
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log lines
+      description: Relevant lines from logs\play-last.log.
+      render: shell
+  - type: textarea
+    id: shots
+    attributes:
+      label: Screenshots

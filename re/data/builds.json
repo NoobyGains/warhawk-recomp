@@ -1,0 +1,15 @@
+{
+  "builds": [
+    {
+      "title_id": "BCES00008",
+      "category": "DG",
+      "version": "01.01",
+      "app_ver": null,
+      "status": "phase0-candidate",
+      "elf": {
+        "bytes": 8403560,
+        "sha256": "b9cee63dc2719439012520a9ae443208013f1634156c7d39e039a997d0f9fe4e"
+      }
+    }
+  ]
+}
