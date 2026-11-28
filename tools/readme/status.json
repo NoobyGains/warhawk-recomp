@@ -132,9 +132,9 @@
         {
           "label": "Map, mode and layout combinations playing through round end",
           "weight": 80,
-          "count": 1,
+          "count": 2,
           "of": 147,
-          "evidence": "Island Outpost, Team Death Match"
+          "evidence": "Island Outpost: Team Death Match (Island Battle) and Death Match (Main Base)"
         },
         {
           "label": "Three and four player split-screen",
@@ -210,6 +210,22 @@
   "changes": [
     {
       "date": "28 Nov 2026",
+      "text": "Likely cause of the flash frames found: the game rewrites some shader programs while the port is still compiling the frame's shaders, so a few draws used the wrong program. A fix (compile from a copy taken when the draw is recorded) is being written."
+    },
+    {
+      "date": "28 Nov 2026",
+      "text": "Sky drawn as flat slabs: cause found and a fix is in the test build. The cloud pass declared its picture as its own depth buffer, and the port read depth that was never written. A run at the right spot will confirm it."
+    },
+    {
+      "date": "28 Nov 2026",
+      "text": "A player position that works in every game mode: the camera's eye position, checked against the known position while walking. The scripted kill hunt now steers by it."
+    },
+    {
+      "date": "28 Nov 2026",
+      "text": "First full native Death Match round: Island Outpost, Main Base, ten minutes to the results page."
+    },
+    {
+      "date": "28 Nov 2026",
       "text": "Test build moved to candidate 4: the HUD stays when player 2 joins, the SPU work costs 20% less CPU, and new shaders compile off the main thread."
     },
     {
@@ -227,14 +243,6 @@
     {
       "date": "23 Nov 2026",
       "text": "Training level plays: walk, turn, collide, tutorial prompts and music."
-    },
-    {
-      "date": "22 Nov 2026",
-      "text": "Whole game program decompiled and described: 22,217 of 22,217 functions."
-    },
-    {
-      "date": "22 Nov 2026",
-      "text": "First native boot to the title screen and menus."
     }
   ]
 }

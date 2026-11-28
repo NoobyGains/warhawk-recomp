@@ -27,13 +27,15 @@
 <!-- CHANGES:START -->
 _Last updated 28 Nov 2026._
 
+- **28 Nov 2026** · Likely cause of the flash frames found: the game rewrites some shader programs while the port is still compiling the frame's shaders, so a few draws used the wrong program. A fix (compile from a copy taken when the draw is recorded) is being written.
+- **28 Nov 2026** · Sky drawn as flat slabs: cause found and a fix is in the test build. The cloud pass declared its picture as its own depth buffer, and the port read depth that was never written. A run at the right spot will confirm it.
+- **28 Nov 2026** · A player position that works in every game mode: the camera's eye position, checked against the known position while walking. The scripted kill hunt now steers by it.
+- **28 Nov 2026** · First full native Death Match round: Island Outpost, Main Base, ten minutes to the results page.
 - **28 Nov 2026** · Test build moved to candidate 4: the HUD stays when player 2 joins, the SPU work costs 20% less CPU, and new shaders compile off the main thread.
 - **28 Nov 2026** · Rare freeze fixed and proven: a PS3 vector-unit mode the port never switched on. A control run without the fix hit the fault at the predicted spot; the test build never did.
 - **28 Nov 2026** · Frame rate back from 13.7 to 31 fps: a debug check was reading from GPU upload memory every frame.
 - **28 Nov 2026** · First native results screen after a full timed match, then a clean 10-minute split-screen match.
 - **23 Nov 2026** · Training level plays: walk, turn, collide, tutorial prompts and music.
-- **22 Nov 2026** · Whole game program decompiled and described: 22,217 of 22,217 functions.
-- **22 Nov 2026** · First native boot to the title screen and menus.
 <!-- CHANGES:END -->
 
 ## The road
@@ -79,7 +81,7 @@ _Last updated 28 Nov 2026._
 
 | | Check | Evidence |
 |:-:|---|---|
-| 1/147 | Map, mode and layout combinations playing through round end | Island Outpost, Team Death Match |
+| 2/147 | Map, mode and layout combinations playing through round end | Island Outpost: Team Death Match (Island Battle) and Death Match (Main Base) |
 | ⬜ | Three and four player split-screen | not tried |
 | ◐ | Settings and stats save and reload | settings save and reload; stats not checked |
 
