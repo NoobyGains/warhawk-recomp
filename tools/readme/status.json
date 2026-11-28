@@ -210,11 +210,11 @@
   "changes": [
     {
       "date": "28 Nov 2026",
-      "text": "Flash frames fixed and proven in both shader modes. The game rewrites some shader programs after the port has recorded a draw, so the replay used the new program with the old draw's settings. The port now compiles each draw from a copy taken when the draw is recorded. In an on/off pair of runs the fix showed no odd frames during play and the build without it showed 67, and a third run with the asynchronous shader setting the launcher uses showed none either. The launcher build now has the fix."
+      "text": "Game data decoding: about 81% of the game's data by size is now decoded and checked. About 62% passes the strict test (every byte belongs to a named field, and each file rebuilds byte for byte from the decoded values): textures, level graphics, shaders, sound banks, map scripts, language tables and the small data formats. Another 20% is standard audio, video and images, whose containers rebuild exactly and whose streams decode without errors. The rest is the last part of the level files. Only the decoders and format notes stay in the project; no game data is published."
     },
     {
       "date": "28 Nov 2026",
-      "text": "Game data decoding: nine formats are now decoded to 100%, including all 581 texture files. Every byte belongs to a named field and each file is rebuilt byte for byte from the decoded values. That is about 17% of the game's data by size, and the map scripts give every spawn point, vehicle and pickup position. The level graphics, audio and video, level files and sound banks are in progress. Only the decoders and format notes stay in the project; no game data is published."
+      "text": "Flash frames fixed and proven in both shader modes. The game rewrites some shader programs after the port has recorded a draw, so the replay used the new program with the old draw's settings. The port now compiles each draw from a copy taken when the draw is recorded. In an on/off pair of runs the fix showed no odd frames during play and the build without it showed 67, and a third run with the asynchronous shader setting the launcher uses showed none either. The launcher build now has the fix."
     },
     {
       "date": "28 Nov 2026",
@@ -226,7 +226,7 @@
     },
     {
       "date": "28 Nov 2026",
-      "text": "New work: frame rates above 30 and PC features. The 30 fps limit is located: one value the game sets at start-up. The PC features start with raw mouse look, key bindings and a field-of-view slider."
+      "text": "Frame rate measured with the game's 30 fps limit switched off: menus run at over 500 fps, the Training level at about 36. The limit is not what holds play back: each frame's processor work is, mostly waiting for SPU jobs. A frame-rate option and the first speed patches are being tested next. PC features in progress: raw mouse look, key bindings and a field-of-view setting."
     },
     {
       "date": "28 Nov 2026",
