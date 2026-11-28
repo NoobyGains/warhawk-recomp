@@ -5,7 +5,7 @@ Measure exactly what a PS3 title update (`update.pkg`) and DLC packs add or over
 
 ## Method & Steps That Worked (Windows PowerShell, Python `-B`)
 1. **Diff installed update files against disc + install log (`inspect_update_files.py`):**
-   - Parse the emulator's `--installpkg` log (`PKG: Entry: type=..., name=...` and `Created`/`Overwritten`/`Didn't overwrite`) so you separate update files from pre-existing disc installs, game-generated files, and worker artifacts.
+   - Parse the emulator's package-install log (`PKG: Entry: type=..., name=...` and `Created`/`Overwritten`/`Didn't overwrite`) so you separate update files from pre-existing disc installs, game-generated files, and worker artifacts.
    - Classify every file by **magic bytes** (add `0xDCA24D00` for `TROPHY.TRP`, `ID3` for tagged MP3s, `NPD\0` for EDATs) and SHA-256 against the disc.
    - Parse `PARAM.SFO` (`ATTRIBUTE` bitfield, `APP_VER`, `PS3_SYSTEM_VER`), `TROPHY.TRP` TOC (`TROPCONF.SFM` counts/grades), and SELF control info (`type=3` NPDRM `app_type` & `content_id`).
 2. **Diff patch PSARCs against base disc PSARC in memory (`inspect_0150_psarcs.py`):**

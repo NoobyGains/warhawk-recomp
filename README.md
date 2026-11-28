@@ -19,7 +19,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/progress-dark.svg">
-  <img src="docs/readme/progress-light.svg" width="100%" alt="Overall progress: 53%">
+  <img src="docs/readme/progress-light.svg" width="100%" alt="Overall progress: 49%">
 </picture>
 
 ### What changed
@@ -51,6 +51,15 @@ _Last updated 28 Nov 2026._
 ### Checklists
 
 <!-- CHECKLISTS:START -->
+#### Rung 2 · Menus with sound — 63%
+
+| | Check | Evidence |
+|:-:|---|---|
+| ✅ | Menus walked by a scripted pad | title, main menu, Local Games and game setup in every match run; run 196 cycled every mode and layout |
+| ✅ | Menu music and button sounds captured | runs 69 and 70: captured music matches the game's own tracks |
+| ⬜ | No unresolved firmware call on the menu path | one unregistered import is still answered with a fake OK (runs 194, 196) |
+| ◐ | Five clean runs in a row with a sound check | menus clean in every run since 190; sound captured in two runs |
+
 #### Rung 3 · One split-screen match — 60%
 
 | | Check | Evidence |

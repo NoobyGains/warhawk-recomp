@@ -46,8 +46,28 @@
       "name": "Rung 2 · Menus with sound",
       "short": "Menus",
       "weight": 10,
-      "state": "done",
-      "note": "menus, music and button sounds"
+      "checklist": [
+        {
+          "label": "Menus walked by a scripted pad",
+          "state": "done",
+          "evidence": "title, main menu, Local Games and game setup in every match run; run 196 cycled every mode and layout"
+        },
+        {
+          "label": "Menu music and button sounds captured",
+          "state": "done",
+          "evidence": "runs 69 and 70: captured music matches the game's own tracks"
+        },
+        {
+          "label": "No unresolved firmware call on the menu path",
+          "state": "todo",
+          "evidence": "one unregistered import is still answered with a fake OK (runs 194, 196)"
+        },
+        {
+          "label": "Five clean runs in a row with a sound check",
+          "state": "half",
+          "evidence": "menus clean in every run since 190; sound captured in two runs"
+        }
+      ]
     },
     {
       "key": "rung3",

@@ -23,3 +23,7 @@ SOFTWARE.
 This licence covers the port's own code and documentation only. It grants no
 rights in Warhawk or any other game, its code or its assets, which belong to
 their owners and are never included in this repository.
+
+Exception: the aircraft render in tools/readme/assets/nemesis-render.webp, and the header images that embed it
+(docs/readme/hero.svg and docs/readme/hero.webp), are derived from "Chernovan Nemesis" by Swiss_Fox and are
+licensed CC BY-NC 4.0, not MIT (https://creativecommons.org/licenses/by-nc/4.0/).

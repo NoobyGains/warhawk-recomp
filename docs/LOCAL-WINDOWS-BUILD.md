@@ -10,7 +10,7 @@ The project does not contain the game. You supply your own Warhawk disc files an
 | You provide | Notes |
 |---|---|
 | Your Warhawk disc files | The folder holding `PS3_DISC.SFB` and `PS3_GAME` (the EU disc, BCES00008). Checked by size and SHA-256. |
-| The decrypted 01.50 program, `EBOOT-0150.elf` | 8,640,304 bytes. Made from your update with RPCS3: install the 01.50 package (`rpcs3 --headless --installpkg`), then `rpcs3 --headless --decrypt <dev_hdd0>\game\BCES00008\USRDIR\EBOOT.BIN`. Steps and traps: `kb\target-build.md`. |
+| The decrypted 01.50 program, `EBOOT-0150.elf` | 8,640,304 bytes. Made from your own copy's 01.50 update with RPCS3, as RPCS3's documentation describes; the builder checks it by size and SHA-256. Checks and traps: `kb\target-build.md`. |
 | The 01.50 update | the package file (`-UpdatePkg`), or it unpacked (`-UpdateRoot`), or a `dev_hdd0` where it is already installed (`-Hdd0Root`). |
 | `dev_flash` from your PS3 firmware | `-FlashRoot`: the folder with `data\font`. |
 | FFmpeg 9.0 (LGPL, shared build) | `-FfmpegRoot`: `include\` and `bin\` with `avcodec-63.dll`, `avutil-61.dll`, `swresample-7.dll`. |

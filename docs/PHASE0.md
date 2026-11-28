@@ -2,7 +2,7 @@
 
 **Status on 2026-11-23.** The 01.01 disc build and the 01.50 target both lift, build and boot to menus on Windows. The native 01.50 Main Menu shows its background video, and audio capture confirmed button sounds. The RPCS3 reference reached a two-player 01.50 split-screen match. [Disc native build](../kb/first-lift-build.md) · [01.50 native build](../kb/port-update-build.md) · [RPCS3 reference](../kb/rpcs3-reference.md)
 
-The analyzed executable came from the supplied European disc image. Its `PARAM.SFO` identifies **BCES00008** with disc `VERSION` **01.01** and no `APP_VER` field. RPCS3 exported an 8,403,560-byte big-endian PPC64 ELF. The separate PSN package is **NPEA00017**, with `VERSION` 02.00 and `APP_VER` 01.50. The two DLC packages identify **BCES00008**. The disc executable fingerprint is recorded as a Phase 0 candidate. [Build fingerprints](../re/data/builds.json)
+The analyzed executable came from a European disc image. Its `PARAM.SFO` identifies **BCES00008** with disc `VERSION` **01.01** and no `APP_VER` field. RPCS3 exported an 8,403,560-byte big-endian PPC64 ELF. The separate PSN package is **NPEA00017**, with `VERSION` 02.00 and `APP_VER` 01.50. The two DLC packages identify **BCES00008**. The disc executable fingerprint is recorded as a Phase 0 candidate. [Build fingerprints](../re/data/builds.json)
 
 Static tools were run from ps3recomp **v0.20.0**, commit `d81c393ee72db80ef89aa4464b23c466edda44b0`. The local analysis contains the command results and generated reports. [ps3recomp release](https://github.com/sp00nznet/ps3recomp/releases/tag/v0.20.0) · [Static analysis report](../work/phase0-static/report.md)
 

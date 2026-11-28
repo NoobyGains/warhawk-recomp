@@ -17,7 +17,7 @@
 | The wiki recommends no settings other than defaults, lists online play as working on game version **1.50**, and every community patch (60 fps, motion blur off, clouds off, skip intro) targets **01.50** for every region | RPCS3 wiki "Warhawk", archive copy of 2026-02-17 |
 | The program hash for BCES00008 01.50 is `PPU-0eb6367a3c104c729305bec4d15ccb85147688bd` | same wiki page |
 | With PPU decoder LLVM there are no in-game sound effects; PPU LLVM plus SPU LLVM crashes while loading; SPU ASMJIT loads without sound effects; **PPU "Interpreter (static)" works with full sound and no crash**, at a reported 10 to 20 fps | RPCS3 issue #12786, comment of 2025-12-03 (US disc BCUS98117, training load) |
-| Sony's update server still lists update 01.50 for BCES00008 (68,781,760 bytes) | `https://a0.ww.np.dl.playstation.net/tpl/np/BCES00008/BCES00008-ver.xml`, 2026-11-22 |
+| Sony's update server still lists update 01.50 for BCES00008 (68,781,760 bytes) | Sony's public update listing, read 2026-11-22 |
 | Fan servers: Warhawk Revived (DNS 198.100.158.95, no whitelist), PSONE (DNS 185.194.142.4, whitelist) | same wiki page |
 
 ## What was actually tested here on 2026-11-22

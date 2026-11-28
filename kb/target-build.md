@@ -1,26 +1,19 @@
 # Getting and verifying the patched target build
 
-**Answer:** the disc's program is usually the launch build; players and community patches use the final update. Take the update straight from Sony's server, install and decrypt it in a private copy of the emulator, prove it is the community's build by its program hash, then measure it. Expect it to be a different program, not a small patch.
+**Answer:** the disc's program is usually the launch build; players and community patches use the final update. Install your own copy's final update in a private copy of RPCS3, which produces the decrypted program, prove it is the community's build by its program hash, then measure it. Expect it to be a different program, not a small patch.
 
 Done for Warhawk BCES00008 → 01.50 on 2026-11-22. Lane: `work\team\target-0150\` (Claude Sonnet); the lead re-checked the file hash, the program hash, the install result and the comparison figures.
 
 ## Steps
 
-1. **Find the update.** Sony's listing (its host uses Sony's own certificate authority, so `curl` needs `-k`):
-   `curl -k -o ver.xml https://a0.ww.np.dl.playstation.net/tpl/np/<TITLEID>/<TITLEID>-ver.xml`
-   It gives the package version, size, `sha1sum` and a plain-http `url`. Download that.
-2. **Check size, then SHA-1.** Trap: the listed SHA-1 is of the file **without its last 32 bytes** (the package trailer holds that SHA-1 plus padding). The whole-file SHA-1 will not match. Script: `check_sha1.py`.
-3. **Private emulator copy**, never the shared one:
-   `robocopy <rpcs3> <copy> /E /XD cache log /XF *.7z` and keep `dev_flash`. Then create `<copy>\log`; without it the emulator prints "Log file open failed".
-4. **Install, headless.** Read `rpcs3.exe --help` first, then
-   `rpcs3.exe --headless --stdout --installpkg <pkg>`
-   Success line in `<copy>\log\RPCS3.log`: `Successfully installed ... version=NN.NN`. A crash at shutdown after that line (exit 0xC0000409) and a "Missing N bytes" warning both appeared here and did no harm. The log is locked while the process runs; read it after exit. Confirm with `tools\disc_info.py` on `<copy>\dev_hdd0\game\<TITLEID>` (APP_VER should be the update version).
-5. **Decrypt.** `rpcs3.exe --headless --stdout --decrypt <copy>\dev_hdd0\game\<TITLEID>\USRDIR\EBOOT.BIN` writes `EBOOT.elf` beside it. Check: big-endian, machine 21 (PPC64), type 2.
-6. **Prove it is the community build.** Set `PPU Decoder: Interpreter (static)` in the copy's `config\config.yml` (no long compile), start the disc folder with `rpcs3.exe --headless --stdout <disc folder>`, let it run 30 to 60 seconds, stop it by process id, and read `ppu_loader: PPU executable hash: PPU-<40 hex>` from the log. Compare with the value on the game's RPCS3 wiki page. The log should also say "Updates found at /dev_hdd0/game/<id>/".
-7. **Measure** with the same toolkit commands as for the disc (`kb\phase0-static.md`). Trap: `ppu_loader.py` names its output files after the input file's name (`EBOOT-0150.functions.json`), so pass that name to `--seed-json` and to the coverage script; otherwise the seed is silently skipped and fewer functions are found. Script: `run_analysis.sh`.
-8. **Compare the two builds:** program headers, entry and TOC, SDK version in the process parameters, descriptor and function counts, instruction counts, imports by library. Scripts: `compare_elf.py`, `procparam.py`.
+1. **Use your own copy.** Install your copy's 01.50 update in a private copy of RPCS3 (not the one you play with) and let RPCS3 produce the decrypted program from it, as RPCS3's own documentation describes. This project does not describe decryption beyond that.
+2. **Check the installed update** with `tools\disc_info.py` on the installed game folder: `APP_VER` should be the update version.
+3. **Check the program file:** big-endian, machine 21 (PPC64), type 2, and for Warhawk 01.50 exactly 8,640,304 bytes with the SHA-256 in the table below.
+4. **Prove it is the community build.** Set `PPU Decoder: Interpreter (static)` in the copy's `config\config.yml` (no long compile), start the disc folder with `rpcs3.exe --headless --stdout <disc folder>`, let it run 30 to 60 seconds, stop it by process id, and read `ppu_loader: PPU executable hash: PPU-<40 hex>` from the log. Compare with the value on the game's RPCS3 wiki page. The log should also say "Updates found at /dev_hdd0/game/<id>/".
+5. **Measure** with the same toolkit commands as for the disc (`kb\phase0-static.md`). Trap: `ppu_loader.py` names its output files after the input file's name (`EBOOT-0150.functions.json`), so pass that name to `--seed-json` and to the coverage script; otherwise the seed is silently skipped and fewer functions are found. Script: `run_analysis.sh`.
+6. **Compare the two builds:** program headers, entry and TOC, SDK version in the process parameters, descriptor and function counts, instruction counts, imports by library. Scripts: `compare_elf.py`, `procparam.py`.
 
-**Good result:** SHA-1 matches without the trailer, APP_VER is right, the ELF header is right, the program hash equals the wiki value and differs from the disc's. **Bad result:** hash mismatch (wrong region or revision), or the disc's hash in the log (the update was not picked up).
+**Good result:** APP_VER is right, the ELF header is right, the program hash equals the wiki value and differs from the disc's. **Bad result:** hash mismatch (wrong region or revision), or the disc's hash in the log (the update was not picked up).
 
 ## Warhawk result
 
