@@ -8,10 +8,6 @@
   },
   "stats": [
     {
-      "value": "Rung 3",
-      "label": "Current milestone"
-    },
-    {
       "value": "31 fps",
       "label": "Split-screen average"
     },

@@ -241,14 +241,17 @@ def progress_card(data, frac, overall, theme):
     fill_w = BW * overall / 100
     defs = [bar_gradient("pbar", X0, X1), bar_gradient("pnum", 40, 300), shimmer_def("pshim")]
     b = [f'<rect x="1" y="1" width="{W - 2}" height="{H - 2}" rx="24" fill="{t["card"]}" stroke="{t["border"]}" stroke-width="2"/>',
-         text(40, 54, "OVERALL PROGRESS · TO EVERY MAP AND MODE", 15, t["eyebrow"], 700, spacing=2),
+         text(40, 54, "OVERALL PROGRESS · TO EVERY MAP AND MODE", 16, t["eyebrow"], 700, spacing=2),
          text(36, 166, pct(overall / 100), 96, "url(#pnum)", 800),
          text(42, 210, f'Updated {data["updated"]}', 16, t["sub"], 500)]
-    tile_w, gap, tx = 168, 8, 464
-    for st in data["stats"][:4]:
-        b.append(f'<rect x="{tx}" y="80" width="{tile_w}" height="104" rx="16" fill="{t["tile"]}"/>')
-        b.append(text(tx + 16, 128, st["value"], 27, t["text"], 800))
-        b.append(text(tx + 16, 160, st["label"], 13, t["sub"], 500))
+    stats = data["stats"][:4]
+    gap = 10
+    tile_w = (1160 - 450 - gap * (len(stats) - 1)) / len(stats)
+    tx = 450
+    for st in stats:
+        b.append(f'<rect x="{tx:.1f}" y="80" width="{tile_w:.1f}" height="104" rx="16" fill="{t["tile"]}"/>')
+        b.append(text(round(tx + 18, 1), 128, st["value"], 30, t["text"], 800))
+        b.append(text(round(tx + 18, 1), 162, st["label"], 16, t["sub"], 500))
         tx += tile_w + gap
     b.append(f'<rect x="{X0}" y="222" width="{BW}" height="28" rx="14" fill="{t["track"]}"/>')
     b.append(f'<rect x="{X0}" y="222" width="{fill_w:.1f}" height="28" rx="14" fill="url(#pbar)"/>')
@@ -265,7 +268,7 @@ def progress_card(data, frac, overall, theme):
         label = ("✓ " if done else "") + st["short"]
         b.append(text(round(mid, 1), 286, label, 14, t["text"] if frac[st["key"]] > 0 else t["sub"],
                       700 if 0 < frac[st["key"]] < 1 else 500, "middle"))
-        b.append(text(round(mid, 1), 307, f'{pct(frac[st["key"]])} done', 13, t["sub"], 400, "middle"))
+        b.append(text(round(mid, 1), 308, f'{pct(frac[st["key"]])} done', 14, t["sub"], 400, "middle"))
     return svg(W, H, "".join(b), f"Overall progress {pct(overall / 100)}", "".join(defs))
 
 
@@ -284,11 +287,11 @@ def road(data, frac, theme):
         stretch = bool(st and st.get("stretch"))
         nodes.append((n["name"].split("|"), f, stretch))
     W, H = 1200, 300
-    x0, x1, cy, r = 92, 1108, 128, 21
+    x0, x1, cy, r = 92, 1108, 128, 25
     step = (x1 - x0) / (len(nodes) - 1)
     defs = [bar_gradient("road", x0, x1)]
     b = [f'<rect x="1" y="1" width="{W - 2}" height="{H - 2}" rx="24" fill="{t["card"]}" stroke="{t["border"]}" stroke-width="2"/>',
-         text(40, 54, "MILESTONES · EACH ONE NEEDS THE ONE BEFORE", 15, t["eyebrow"], 700, spacing=2)]
+         text(40, 54, "MILESTONES · THE ROAD TO EVERY MAP AND MODE", 16, t["eyebrow"], 700, spacing=2)]
     # the line: coloured up to the furthest point reached
     reached = 0.0
     for i, (_, f, stretch) in enumerate(nodes):
@@ -312,7 +315,7 @@ def road(data, frac, theme):
             b.append(f'<circle cx="{cx:.1f}" cy="{cy}" r="{r}" fill="{t["card"]}" stroke="{t["track"]}" stroke-width="5"/>')
             b.append(f'<circle cx="{cx:.1f}" cy="{cy}" r="{r - 1}" fill="none" stroke="url(#road)" stroke-width="5" '
                      f'stroke-linecap="round" stroke-dasharray="{circ * f:.1f} {circ:.1f}" transform="rotate(-90 {cx:.1f} {cy})"/>')
-            b.append(text(round(cx, 1), cy + 5, pct(f), 13, t["text"], 800, "middle"))
+            b.append(text(round(cx, 1), cy + 5, pct(f), 15, t["text"], 800, "middle"))
             status, scol = "In progress", t["text"]
         else:
             dash = ' stroke-dasharray="4 4"' if stretch else ""
@@ -321,7 +324,7 @@ def road(data, frac, theme):
         col = t["text"] if f > 0 else t["sub"]
         for j, line in enumerate(lines):
             b.append(text(round(cx, 1), 186 + j * 21, line, 16, col, 700 if 0 < f < 1 else 500, "middle"))
-        b.append(text(round(cx, 1), 186 + len(lines) * 21 + 8, status, 13, scol, 600, "middle"))
+        b.append(text(round(cx, 1), 186 + len(lines) * 21 + 9, status, 14, scol, 600, "middle"))
     return svg(W, H, "".join(b), "Project milestones", "".join(defs))
 
 
@@ -331,10 +334,10 @@ def rungs(data, frac, theme):
     t = THEMES[theme]
     rows = data["stages"]
     W, H = 1200, 84 + len(rows) * 58
-    bx0, bx1 = 470, 1060
+    bx0, bx1 = 560, 1060
     defs = [bar_gradient("rbar", bx0, bx1)]
     b = [f'<rect x="1" y="1" width="{W - 2}" height="{H - 2}" rx="24" fill="{t["card"]}" stroke="{t["border"]}" stroke-width="2"/>',
-         text(40, 54, "PROGRESS BY STAGE", 15, t["eyebrow"], 700, spacing=2)]
+         text(40, 54, "PROGRESS BY STAGE", 16, t["eyebrow"], 700, spacing=2)]
     y = 100
     for st in rows:
         f = frac[st["key"]]
@@ -342,9 +345,9 @@ def rungs(data, frac, theme):
         b.append(text(40, y, st["name"], 19, t["sub"] if stretch else t["text"], 700))
         detail = ("stretch goal · outside the 100%" if stretch else
                   f'{st["weight"]}% of the bar · {stage_detail(st, frac)}')
-        if len(detail) > 62:
-            print(f"  warning: stage note too long for the panel ({len(detail)} > 62 chars): {detail}")
-        b.append(text(40, y + 22, detail, 14, t["sub"], 400))
+        if len(detail) > 58:
+            print(f"  warning: stage note too long for the panel ({len(detail)} > 58 chars): {detail}")
+        b.append(text(40, y + 23, detail, 15, t["sub"], 400))
         stroke = f' stroke="{t["todo"]}" stroke-dasharray="5 5"' if stretch else ""
         b.append(f'<rect x="{bx0}" y="{y - 9}" width="{bx1 - bx0}" height="16" rx="8" fill="{t["track"]}"{stroke}/>')
         if f > 0:
