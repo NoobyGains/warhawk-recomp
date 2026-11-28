@@ -210,7 +210,15 @@
   "changes": [
     {
       "date": "28 Nov 2026",
-      "text": "Game data decoding: about 81% of the game's data by size is now decoded and checked. About 62% passes the strict test (every byte belongs to a named field, and each file rebuilds byte for byte from the decoded values): textures, level graphics, shaders, sound banks, map scripts, language tables and the small data formats. Another 20% is standard audio, video and images, whose containers rebuild exactly and whose streams decode without errors. The rest is the last part of the level files. Only the decoders and format notes stay in the project; no game data is published."
+      "text": "Game data decoding: about 82% of the game's data by size is decoded and checked. About 62% passes the strict test (every byte belongs to a named field, and each file rebuilds byte for byte from the decoded values): textures, level graphics, shaders, sound banks, map scripts, language tables and the small data formats. Another 20% is standard audio, video and images, whose containers rebuild exactly and whose streams decode without errors. The level files are about 95% decoded and already rebuild byte for byte; the last 11 MB is still being worked out. Only the decoders and format notes stay in the project; no game data is published."
+    },
+    {
+      "date": "28 Nov 2026",
+      "text": "Level collision decoded from the game files and checked against the game itself: in a test run the port asked the game's own collision code how far each way was clear, and 907 of 912 answers match the decoded collision to within half a unit. Ladders are decoded too, so the scripted player can plan routes up to every aircraft pad instead of walking into walls."
+    },
+    {
+      "date": "28 Nov 2026",
+      "text": "PC features built into a test build, switched off by default: raw mouse look on foot, key bindings, a field-of-view setting and a frame-rate limit option. First runs and a hand test at the keyboard are next."
     },
     {
       "date": "28 Nov 2026",
@@ -218,7 +226,7 @@
     },
     {
       "date": "28 Nov 2026",
-      "text": "Level collision decoded from the game files: the floors, walls, ramps and railings of the multiplayer maps. Player positions from test runs sit on the decoded floors to within a quarter of a unit, and the railing that blocked the scripted player in an earlier run is there. The scripted player can now plan routes around walls instead of walking into them."
+      "text": "Frame rate measured with the game's 30 fps limit switched off: menus run at over 500 fps, the Training level at about 36. The limit is not what holds play back: each frame's processor work is, mostly waiting for SPU jobs. A frame-rate option and the first speed patches are being tested next. PC features in progress: raw mouse look, key bindings and a field-of-view setting."
     },
     {
       "date": "28 Nov 2026",
@@ -226,23 +234,15 @@
     },
     {
       "date": "28 Nov 2026",
-      "text": "Frame rate measured with the game's 30 fps limit switched off: menus run at over 500 fps, the Training level at about 36. The limit is not what holds play back: each frame's processor work is, mostly waiting for SPU jobs. A frame-rate option and the first speed patches are being tested next. PC features in progress: raw mouse look, key bindings and a field-of-view setting."
-    },
-    {
-      "date": "28 Nov 2026",
-      "text": "A player position that works in every game mode: the camera's eye position, checked against the known position while walking. The scripted kill hunt now steers by it."
-    },
-    {
-      "date": "28 Nov 2026",
       "text": "First full native Death Match round: Island Outpost, Main Base, ten minutes to the results page."
     },
     {
       "date": "28 Nov 2026",
-      "text": "Test build moved to candidate 4: the HUD stays when player 2 joins, the SPU work costs 20% less CPU, and new shaders compile off the main thread."
+      "text": "Rare freeze fixed and proven: a PS3 vector-unit mode the port never switched on. A control run without the fix hit the fault at the predicted spot; the test build never did."
     },
     {
       "date": "28 Nov 2026",
-      "text": "Rare freeze fixed and proven: a PS3 vector-unit mode the port never switched on. A control run without the fix hit the fault at the predicted spot; the test build never did."
+      "text": "A player position that works in every game mode: the camera's eye position, checked against the known position while walking. The scripted kill hunt now steers by it."
     }
   ]
 }
