@@ -27,18 +27,15 @@
 <!-- CHANGES:START -->
 _Last updated 28 Nov 2026._
 
+- **28 Nov 2026** · Flash frames fixed and proven: the game rewrites some shader programs after the port has recorded a draw, so the replay used the new program with the old draw's settings. The port now compiles each draw from a copy taken when the draw is recorded. In an on/off pair of test runs the build with the fix showed no odd frames during play and the build without it showed 67. One more run with the asynchronous shader setting is still to come.
+- **28 Nov 2026** · Level collision decoded from the game files: the floors, walls, ramps and railings of the multiplayer maps. Player positions from test runs sit on the decoded floors to within a quarter of a unit, and the railing that blocked the scripted player in an earlier run is there. The scripted player can now plan routes around walls instead of walking into them.
 - **28 Nov 2026** · Game data decoding has started. Three formats are decoded to 100%: every byte belongs to a named field, and each file is rebuilt byte for byte from the decoded values: the language tables (88 files), the shader programs (66 files) and the map scripts (508 files). The map scripts give every spawn point, vehicle and pickup position for all 143 multiplayer layouts. Only the decoders and format notes stay in the project; no game data is published.
 - **28 Nov 2026** · Sky slabs: in a test run the first fix turned the flat yellow slabs into blocky cloud-textured slabs. The rest of the fault is found: the cloud picture is stored swizzled (tiled) and was copied row by row. A second fix is written and waiting for a test run.
-- **28 Nov 2026** · New work: frame rates above 30 (the game's own limit is one start-up value) and PC features, starting with raw mouse look, key bindings and a field-of-view slider. Both follow the Resistance: Fall of Man PC port, which uses the same toolkit.
-- **28 Nov 2026** · Likely cause of the flash frames found: the game rewrites some shader programs while the port is still compiling the frame's shaders, so a few draws used the wrong program. A fix (compile from a copy taken when the draw is recorded) is being written.
-- **28 Nov 2026** · Sky drawn as flat slabs: cause found and a fix is in the test build. The cloud pass declared its picture as its own depth buffer, and the port read depth that was never written. A run at the right spot will confirm it.
+- **28 Nov 2026** · New work: frame rates above 30 and PC features. The 30 fps limit is located: one value the game sets at start-up. The PC features start with raw mouse look, key bindings and a field-of-view slider.
 - **28 Nov 2026** · A player position that works in every game mode: the camera's eye position, checked against the known position while walking. The scripted kill hunt now steers by it.
 - **28 Nov 2026** · First full native Death Match round: Island Outpost, Main Base, ten minutes to the results page.
 - **28 Nov 2026** · Test build moved to candidate 4: the HUD stays when player 2 joins, the SPU work costs 20% less CPU, and new shaders compile off the main thread.
 - **28 Nov 2026** · Rare freeze fixed and proven: a PS3 vector-unit mode the port never switched on. A control run without the fix hit the fault at the predicted spot; the test build never did.
-- **28 Nov 2026** · Frame rate back from 13.7 to 31 fps: a debug check was reading from GPU upload memory every frame.
-- **28 Nov 2026** · First native results screen after a full timed match, then a clean 10-minute split-screen match.
-- **23 Nov 2026** · Training level plays: walk, turn, collide, tutorial prompts and music.
 <!-- CHANGES:END -->
 
 ## The road
