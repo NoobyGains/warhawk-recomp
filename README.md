@@ -27,8 +27,8 @@
 <!-- CHANGES:START -->
 _Last updated 28 Nov 2026._
 
+- **28 Nov 2026** · Flash frames fixed and proven in both shader modes. The game rewrites some shader programs after the port has recorded a draw, so the replay used the new program with the old draw's settings. The port now compiles each draw from a copy taken when the draw is recorded. In an on/off pair of runs the fix showed no odd frames during play and the build without it showed 67, and a third run with the asynchronous shader setting the launcher uses showed none either. The launcher build now has the fix.
 - **28 Nov 2026** · Game data decoding: nine formats are now decoded to 100%, including all 581 texture files. Every byte belongs to a named field and each file is rebuilt byte for byte from the decoded values. That is about 17% of the game's data by size, and the map scripts give every spawn point, vehicle and pickup position. The level graphics, audio and video, level files and sound banks are in progress. Only the decoders and format notes stay in the project; no game data is published.
-- **28 Nov 2026** · Flash frames fixed and proven: the game rewrites some shader programs after the port has recorded a draw, so the replay used the new program with the old draw's settings. The port now compiles each draw from a copy taken when the draw is recorded. In an on/off pair of test runs the build with the fix showed no odd frames during play and the build without it showed 67. One more run with the asynchronous shader setting is still to come.
 - **28 Nov 2026** · Level collision decoded from the game files: the floors, walls, ramps and railings of the multiplayer maps. Player positions from test runs sit on the decoded floors to within a quarter of a unit, and the railing that blocked the scripted player in an earlier run is there. The scripted player can now plan routes around walls instead of walking into them.
 - **28 Nov 2026** · Sky slabs: in a test run the first fix turned the flat yellow slabs into blocky cloud-textured slabs. The rest of the fault is found: the cloud picture is stored swizzled (tiled) and was copied row by row. A second fix is written and waiting for a test run.
 - **28 Nov 2026** · New work: frame rates above 30 and PC features. The 30 fps limit is located: one value the game sets at start-up. The PC features start with raw mouse look, key bindings and a field-of-view slider.
@@ -94,7 +94,7 @@ Every PS3 system is its own area, and each one needs hands. You can help without
 
 | System | What it needs now | Issues |
 |---|---|---|
-| Graphics (RSX → Direct3D 12) | Sky drawn as flat slabs, washed-out sky, flash frames after shader stalls, a smeared band in player 2's view | [`area: renderer`](https://github.com/NoobyGains/warhawk-recomp/issues?q=is%3Aopen+label%3A%22area%3A+renderer%22) |
+| Graphics (RSX → Direct3D 12) | Sky drawn as flat slabs, washed-out sky, a smeared band in player 2's view | [`area: renderer`](https://github.com/NoobyGains/warhawk-recomp/issues?q=is%3Aopen+label%3A%22area%3A+renderer%22) |
 | Controllers | Two real controllers in split-screen; round stick dead zone | [`area: input`](https://github.com/NoobyGains/warhawk-recomp/issues?q=is%3Aopen+label%3A%22area%3A+input%22) |
 | Performance | Speed patches for SPU and PPU float code, measured in game | [`area: performance`](https://github.com/NoobyGains/warhawk-recomp/issues?q=is%3Aopen+label%3A%22area%3A+performance%22) |
 | PC shell | The one-script builder in this repository; window letterbox | [`area: pc-shell`](https://github.com/NoobyGains/warhawk-recomp/issues?q=is%3Aopen+label%3A%22area%3A+pc-shell%22) |

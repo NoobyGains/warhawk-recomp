@@ -210,11 +210,11 @@
   "changes": [
     {
       "date": "28 Nov 2026",
-      "text": "Game data decoding: nine formats are now decoded to 100%, including all 581 texture files. Every byte belongs to a named field and each file is rebuilt byte for byte from the decoded values. That is about 17% of the game's data by size, and the map scripts give every spawn point, vehicle and pickup position. The level graphics, audio and video, level files and sound banks are in progress. Only the decoders and format notes stay in the project; no game data is published."
+      "text": "Flash frames fixed and proven in both shader modes. The game rewrites some shader programs after the port has recorded a draw, so the replay used the new program with the old draw's settings. The port now compiles each draw from a copy taken when the draw is recorded. In an on/off pair of runs the fix showed no odd frames during play and the build without it showed 67, and a third run with the asynchronous shader setting the launcher uses showed none either. The launcher build now has the fix."
     },
     {
       "date": "28 Nov 2026",
-      "text": "Flash frames fixed and proven: the game rewrites some shader programs after the port has recorded a draw, so the replay used the new program with the old draw's settings. The port now compiles each draw from a copy taken when the draw is recorded. In an on/off pair of test runs the build with the fix showed no odd frames during play and the build without it showed 67. One more run with the asynchronous shader setting is still to come."
+      "text": "Game data decoding: nine formats are now decoded to 100%, including all 581 texture files. Every byte belongs to a named field and each file is rebuilt byte for byte from the decoded values. That is about 17% of the game's data by size, and the map scripts give every spawn point, vehicle and pickup position. The level graphics, audio and video, level files and sound banks are in progress. Only the decoders and format notes stay in the project; no game data is published."
     },
     {
       "date": "28 Nov 2026",
