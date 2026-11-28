@@ -94,7 +94,7 @@
         {
           "label": "Kill the other player",
           "state": "todo",
-          "evidence": "the scripted kill route is being built"
+          "evidence": "aiming and firing work: in run 205 the scripted player turned to player 2 within 5 degrees and fired 42 bursts, but into a wall between them; a line-of-sight check from the decoded collision is being added"
         },
         {
           "label": "Match ends on the results screen",
@@ -210,7 +210,7 @@
   "changes": [
     {
       "date": "28 Nov 2026",
-      "text": "Game data decoding: about 82% of the game's data by size is decoded and checked. About 62% passes the strict test (every byte belongs to a named field, and each file rebuilds byte for byte from the decoded values): textures, level graphics, shaders, sound banks, map scripts, language tables and the small data formats. Another 20% is standard audio, video and images, whose containers rebuild exactly and whose streams decode without errors. The level files are about 95% decoded and already rebuild byte for byte; the last 11 MB is still being worked out. Only the decoders and format notes stay in the project; no game data is published."
+      "text": "Game data decoding: about 82% of the game's data by size is decoded and checked. About 62% passes the strict test (every byte belongs to a named field, and each file rebuilds byte for byte from the decoded values): textures, level graphics, shaders, sound banks, map scripts, language tables and the small data formats. Another 20% is standard audio, video and images, whose containers rebuild exactly and whose streams decode without errors. The level files are about 97% decoded and already rebuild byte for byte; the last 8 MB is still being worked out. Only the decoders and format notes stay in the project; no game data is published."
     },
     {
       "date": "28 Nov 2026",

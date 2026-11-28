@@ -27,7 +27,7 @@
 <!-- CHANGES:START -->
 _Last updated 28 Nov 2026._
 
-- **28 Nov 2026** · Game data decoding: about 82% of the game's data by size is decoded and checked. About 62% passes the strict test (every byte belongs to a named field, and each file rebuilds byte for byte from the decoded values): textures, level graphics, shaders, sound banks, map scripts, language tables and the small data formats. Another 20% is standard audio, video and images, whose containers rebuild exactly and whose streams decode without errors. The level files are about 95% decoded and already rebuild byte for byte; the last 11 MB is still being worked out. Only the decoders and format notes stay in the project; no game data is published.
+- **28 Nov 2026** · Game data decoding: about 82% of the game's data by size is decoded and checked. About 62% passes the strict test (every byte belongs to a named field, and each file rebuilds byte for byte from the decoded values): textures, level graphics, shaders, sound banks, map scripts, language tables and the small data formats. Another 20% is standard audio, video and images, whose containers rebuild exactly and whose streams decode without errors. The level files are about 97% decoded and already rebuild byte for byte; the last 8 MB is still being worked out. Only the decoders and format notes stay in the project; no game data is published.
 - **28 Nov 2026** · Level collision decoded from the game files and checked against the game itself: in a test run the port asked the game's own collision code how far each way was clear, and 907 of 912 answers match the decoded collision to within half a unit. Ladders are decoded too, so the scripted player can plan routes up to every aircraft pad instead of walking into walls.
 - **28 Nov 2026** · PC features built into a test build, switched off by default: raw mouse look on foot, key bindings, a field-of-view setting and a frame-rate limit option. First runs and a hand test at the keyboard are next.
 - **28 Nov 2026** · Flash frames fixed and proven in both shader modes. The game rewrites some shader programs after the port has recorded a draw, so the replay used the new program with the old draw's settings. The port now compiles each draw from a copy taken when the draw is recorded. In an on/off pair of runs the fix showed no odd frames during play and the build without it showed 67, and a third run with the asynchronous shader setting the launcher uses showed none either. The launcher build now has the fix.
@@ -70,7 +70,7 @@ _Last updated 28 Nov 2026._
 | ✅ | Both views draw terrain, sky and HUD | run 194; the sky still washes out in some views |
 | ◐ | Drive a vehicle | shown solo (run 182), not yet in a split match |
 | ◐ | Fly a Warhawk | shown solo (run 182), not yet in a split match |
-| ⬜ | Kill the other player | the scripted kill route is being built |
+| ⬜ | Kill the other player | aiming and firing work: in run 205 the scripted player turned to player 2 within 5 degrees and fired 42 bursts, but into a wall between them; a line-of-sight check from the decoded collision is being added |
 | ✅ | Match ends on the results screen | runs 168 and 194 |
 | ✅ | 10 minutes without a crash | run 194 |
 | ✅ | 25 fps or more on average | 31 fps in run 194 |
