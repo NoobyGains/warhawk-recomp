@@ -27,6 +27,9 @@
 <!-- CHANGES:START -->
 _Last updated 28 Nov 2026._
 
+- **28 Nov 2026** · Game data decoding has started. Three formats are decoded to 100%: every byte belongs to a named field, and each file is rebuilt byte for byte from the decoded values: the language tables (88 files), the shader programs (66 files) and the map scripts (508 files). The map scripts give every spawn point, vehicle and pickup position for all 143 multiplayer layouts. Only the decoders and format notes stay in the project; no game data is published.
+- **28 Nov 2026** · Sky slabs: in a test run the first fix turned the flat yellow slabs into blocky cloud-textured slabs. The rest of the fault is found: the cloud picture is stored swizzled (tiled) and was copied row by row. A second fix is written and waiting for a test run.
+- **28 Nov 2026** · New work: frame rates above 30 (the game's own limit is one start-up value) and PC features, starting with raw mouse look, key bindings and a field-of-view slider. Both follow the Resistance: Fall of Man PC port, which uses the same toolkit.
 - **28 Nov 2026** · Likely cause of the flash frames found: the game rewrites some shader programs while the port is still compiling the frame's shaders, so a few draws used the wrong program. A fix (compile from a copy taken when the draw is recorded) is being written.
 - **28 Nov 2026** · Sky drawn as flat slabs: cause found and a fix is in the test build. The cloud pass declared its picture as its own depth buffer, and the port read depth that was never written. A run at the right spot will confirm it.
 - **28 Nov 2026** · A player position that works in every game mode: the camera's eye position, checked against the known position while walking. The scripted kill hunt now steers by it.
