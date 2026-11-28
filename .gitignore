@@ -1,0 +1,55 @@
+# NEVER commit game files or anything generated from them.
+# The repo holds only our own code, patches, tools and docs ("bring your own game").
+# Patterns for folders are anchored to the repo root (leading /) so they never
+# hide our own source folders such as port/spu/.
+
+# Your own game files (disc dump, update, decrypted executables)
+/Game/
+/game/
+/hdd0/
+/dev_hdd0/
+PS3_GAME/
+PARAM.SFO
+*.ELF
+*.elf
+*.BIN
+*.bin
+*.self
+*.SELF
+*.sprx
+*.prx
+*.pkg
+*.PUP
+*.rap
+*.edat
+*.sdat
+*.iso
+*.psarc
+*.rpf
+
+# Archives of game files
+*.zip
+*.7z
+*.rar
+*.tar
+*.gz
+
+# Everything the pipeline generates from the game (lifted code is game-derived):
+# analysis, lifted PPU and SPU code, SPU images, the patched toolkit copy
+/work/
+
+# Reverse-engineering projects hold the decrypted binary
+*.gpr
+*.rep/
+
+# Build output, logs and local tooling
+/build/
+/build-*/
+*.log
+.venv/
+__pycache__/
+*.pyc
+
+# Local secrets and machine settings
+.env
+.claude/settings.local.json

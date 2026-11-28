@@ -1,0 +1,115 @@
+<p align="center">
+  <img src="docs/readme/hero.svg" width="100%" alt="Does Warhawk run natively on PC yet? Getting there.">
+</p>
+
+<p align="center">
+  <b>Warhawk (PS3, 2007) as a native Windows x64 program</b>, built by static recompilation with
+  <a href="https://github.com/sp00nznet/ps3recomp">ps3recomp</a>.<br>
+  Fan-made · no emulator at play time · bring your own game
+</p>
+
+## Status
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/progress-dark.svg">
+  <img src="docs/readme/progress-light.svg" width="100%" alt="Overall progress: 53%">
+</picture>
+
+### What changed
+
+<!-- CHANGES:START -->
+_Last updated 28 Nov 2026._
+
+- **28 Nov 2026** · Test build moved to candidate 4: the HUD stays when player 2 joins, the SPU work costs 20% less CPU, and new shaders compile off the main thread.
+- **28 Nov 2026** · Root cause of a rare freeze found: a PS3 vector-unit mode the port never switched on. The fix is in the test build; its proof run is under way.
+- **28 Nov 2026** · Frame rate back from 13.7 to 31 fps: a debug check was reading from GPU upload memory every frame.
+- **28 Nov 2026** · First native results screen after a full timed match, then a clean 10-minute split-screen match.
+- **23 Nov 2026** · Training level plays: walk, turn, collide, tutorial prompts and music.
+- **22 Nov 2026** · Whole game program decompiled and described: 22,217 of 22,217 functions.
+- **22 Nov 2026** · First native boot to the title screen and menus.
+<!-- CHANGES:END -->
+
+## The road
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/milestones-dark.svg">
+  <img src="docs/readme/milestones-light.svg" width="100%" alt="Milestones: game measured and translated, whole program decompiled, boots to title, menus with sound and Training level done; split-screen match in progress; all maps and modes to do; LAN and online are stretch goals.">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/stages-dark.svg">
+  <img src="docs/readme/stages-light.svg" width="100%" alt="Progress by stage, with the weight of each stage.">
+</picture>
+
+### Checklists
+
+<!-- CHECKLISTS:START -->
+#### Rung 3 · One split-screen match — 60%
+
+| | Check | Evidence |
+|:-:|---|---|
+| ✅ | Two players spawn | every split-screen run since run 168 |
+| ✅ | Both views draw terrain, sky and HUD | run 194; the sky still washes out in some views |
+| ◐ | Drive a vehicle | shown solo (run 182), not yet in a split match |
+| ◐ | Fly a Warhawk | shown solo (run 182), not yet in a split match |
+| ⬜ | Kill the other player | the scripted kill route is being built |
+| ✅ | Match ends on the results screen | runs 168 and 194 |
+| ✅ | 10 minutes without a crash | run 194 |
+| ✅ | 25 fps or more on average | 31 fps in run 194 |
+| ⬜ | Three gate runs out of three | waiting for the full route, kill included |
+| ⬜ | Two real controllers | scripted pads so far |
+
+#### Rung 4 · All maps and modes — 6%
+
+| | Check | Evidence |
+|:-:|---|---|
+| 1/147 | Map, mode and layout combinations playing through round end | Island Outpost, Team Death Match |
+| ⬜ | Three and four player split-screen | not tried |
+| ◐ | Settings and stats save and reload | settings save and reload; stats not checked |
+
+✅ proven · ◐ half (seen, but not yet in the full setting) · ⬜ not yet
+<!-- CHECKLISTS:END -->
+
+## How the bar is scored
+
+One scale, fixed before the numbers, so it cannot drift to flatter the project.
+
+- **The finish line is rung 4:** every map, mode and layout the game offers offline, 3 and 4 player split-screen, and saves. That is the project's own definition of done. LAN and online play are stretch goals and sit outside the 100%.
+- **Stages are weighted by the work they take:** groundwork 10%, boots to title 10%, menus with sound 10%, one split-screen match 35%, all maps and modes 35%.
+- **Inside a stage, only proven checks count.** A check is proven when a test run on the RTX 5090 test PC shows it and the evidence (log lines and screenshots) has been checked by someone other than the agent that ran it. Something seen only outside the full setting, such as flying a Warhawk in a solo test rather than in a split-screen match, counts half.
+- **Every number on this page comes from one file,** [`tools/readme/status.json`](tools/readme/status.json). [`make_readme_art.py`](tools/readme/make_readme_art.py) draws the graphics and fills the checklists from it.
+
+## How it works
+
+The PS3 runs Warhawk's main code on a PowerPC core, its heavy jobs on SPU co-processors, and its graphics on the RSX chip. An emulator translates all of that while you play. Static recompilation does the translation once, ahead of time:
+
+1. **Measure.** The target is the EU disc (BCES00008) with update 01.50, the version the community's servers and patches use. Your decrypted game program is pinned by size and SHA-256.
+2. **Lift.** ps3recomp finds about 22,600 functions in the game program and writes each one out as C++. The SPU job programs are lifted as well.
+3. **Build.** clang-cl compiles everything into one Windows executable, together with numbered patches to the toolkit for firmware services, the Direct3D 12 renderer and controllers.
+4. **Play.** The executable runs the game's own logic natively. System calls go to native Windows code, and RSX graphics commands are translated to Direct3D 12.
+
+The whole game program has also been decompiled with Ghidra and read: 22,217 functions described and 591 virtual tables named. Most faults are found by reading what the game expects, then comparing with the real game running in RPCS3.
+
+## Bring your own game
+
+This repository will never contain game code, assets, keys, firmware, decrypted programs or anything generated from them, and `.gitignore` blocks them all. The port is built on your own PC from a dump of your own copy.
+
+**In the repository today:** this page and the script that draws it. The port's tools, toolkit patches and notes follow after a review that keeps every byte of game material out.
+
+## Built on
+
+- [ps3recomp](https://github.com/sp00nznet/ps3recomp), the PS3 static recompilation toolkit (pinned at v0.20.0)
+- [Ghidra](https://github.com/NationalSecurityAgency/ghidra), for decompiling the whole program
+- [RPCS3](https://github.com/RPCS3/rpcs3), the reference for how the real game behaves (read for behaviour only; no code copied)
+
+## Credits
+
+The aircraft in the header is rendered from ["Chernovan Nemesis"](https://sketchfab.com/3d-models/chernovan-nemesis-c6c91c73e93444f4b72d6c24db778e73) by [Swiss_Fox](https://sketchfab.com/Swiss_Fox), licensed [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). Changes: re-lit, recoloured and cropped (render script in [`tools/readme/assets`](tools/readme/assets)). Because of that licence, the header image may not be used commercially.
+
+## Not affiliated
+
+Fan project. Not affiliated with or endorsed by Sony Interactive Entertainment. Warhawk and PlayStation are trademarks of their owners. No game files, keys or executables are hosted or linked here.
+
+## License
+
+The port's own code and documentation are MIT licensed: see [LICENSE](LICENSE).

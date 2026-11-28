@@ -1,0 +1,224 @@
+{
+  "updated": "28 Nov 2026",
+  "current": {
+    "eyebrow": "CURRENT MILESTONE",
+    "title": "Rung 3",
+    "subtitle": "One split-screen match",
+    "stage": "rung3"
+  },
+  "stats": [
+    {
+      "value": "Rung 3",
+      "label": "Current milestone"
+    },
+    {
+      "value": "31 fps",
+      "label": "Split-screen average"
+    },
+    {
+      "value": "10 min",
+      "label": "Longest clean match"
+    },
+    {
+      "value": "22,217",
+      "label": "Functions decompiled"
+    }
+  ],
+  "stages": [
+    {
+      "key": "groundwork",
+      "name": "Groundwork",
+      "short": "Groundwork",
+      "weight": 10,
+      "state": "done",
+      "note": "program pinned, lifted, built, decompiled"
+    },
+    {
+      "key": "rung1",
+      "name": "Rung 1 · Boots to title",
+      "short": "Title",
+      "weight": 10,
+      "state": "done",
+      "note": "title and Main Menu from a cold start"
+    },
+    {
+      "key": "rung2",
+      "name": "Rung 2 · Menus with sound",
+      "short": "Menus",
+      "weight": 10,
+      "state": "done",
+      "note": "menus, music and button sounds"
+    },
+    {
+      "key": "rung3",
+      "name": "Rung 3 · One split-screen match",
+      "short": "Split-screen match",
+      "weight": 35,
+      "checklist": [
+        {
+          "label": "Two players spawn",
+          "state": "done",
+          "evidence": "every split-screen run since run 168"
+        },
+        {
+          "label": "Both views draw terrain, sky and HUD",
+          "state": "done",
+          "evidence": "run 194; the sky still washes out in some views"
+        },
+        {
+          "label": "Drive a vehicle",
+          "state": "half",
+          "evidence": "shown solo (run 182), not yet in a split match"
+        },
+        {
+          "label": "Fly a Warhawk",
+          "state": "half",
+          "evidence": "shown solo (run 182), not yet in a split match"
+        },
+        {
+          "label": "Kill the other player",
+          "state": "todo",
+          "evidence": "the scripted kill route is being built"
+        },
+        {
+          "label": "Match ends on the results screen",
+          "state": "done",
+          "evidence": "runs 168 and 194"
+        },
+        {
+          "label": "10 minutes without a crash",
+          "state": "done",
+          "evidence": "run 194"
+        },
+        {
+          "label": "25 fps or more on average",
+          "state": "done",
+          "evidence": "31 fps in run 194"
+        },
+        {
+          "label": "Three gate runs out of three",
+          "state": "todo",
+          "evidence": "waiting for the full route, kill included"
+        },
+        {
+          "label": "Two real controllers",
+          "state": "todo",
+          "evidence": "scripted pads so far"
+        }
+      ]
+    },
+    {
+      "key": "rung4",
+      "name": "Rung 4 · All maps and modes",
+      "short": "All maps & modes",
+      "weight": 35,
+      "checklist": [
+        {
+          "label": "Map, mode and layout combinations playing through round end",
+          "weight": 80,
+          "count": 1,
+          "of": 147,
+          "evidence": "Island Outpost, Team Death Match"
+        },
+        {
+          "label": "Three and four player split-screen",
+          "weight": 10,
+          "state": "todo",
+          "evidence": "not tried"
+        },
+        {
+          "label": "Settings and stats save and reload",
+          "weight": 10,
+          "state": "half",
+          "evidence": "settings save and reload; stats not checked"
+        }
+      ]
+    },
+    {
+      "key": "rung5",
+      "name": "Rung 5 · LAN match",
+      "short": "LAN",
+      "weight": 0,
+      "stretch": true,
+      "state": "todo",
+      "note": "two PCs, the game's own LAN browser"
+    },
+    {
+      "key": "rung6",
+      "name": "Rung 6 · Online via a fan server",
+      "short": "Online",
+      "weight": 0,
+      "stretch": true,
+      "state": "todo",
+      "note": "only with the server operators' agreement"
+    }
+  ],
+  "road": [
+    {
+      "name": "Game measured|and translated",
+      "state": "done"
+    },
+    {
+      "name": "Whole program|decompiled",
+      "state": "done"
+    },
+    {
+      "name": "Boots to|title",
+      "stage": "rung1"
+    },
+    {
+      "name": "Menus with|sound",
+      "stage": "rung2"
+    },
+    {
+      "name": "Training level|plays",
+      "state": "done"
+    },
+    {
+      "name": "Split-screen|match",
+      "stage": "rung3"
+    },
+    {
+      "name": "All maps|and modes",
+      "stage": "rung4"
+    },
+    {
+      "name": "LAN|match",
+      "stage": "rung5"
+    },
+    {
+      "name": "Online",
+      "stage": "rung6"
+    }
+  ],
+  "changes": [
+    {
+      "date": "28 Nov 2026",
+      "text": "Test build moved to candidate 4: the HUD stays when player 2 joins, the SPU work costs 20% less CPU, and new shaders compile off the main thread."
+    },
+    {
+      "date": "28 Nov 2026",
+      "text": "Root cause of a rare freeze found: a PS3 vector-unit mode the port never switched on. The fix is in the test build; its proof run is under way."
+    },
+    {
+      "date": "28 Nov 2026",
+      "text": "Frame rate back from 13.7 to 31 fps: a debug check was reading from GPU upload memory every frame."
+    },
+    {
+      "date": "28 Nov 2026",
+      "text": "First native results screen after a full timed match, then a clean 10-minute split-screen match."
+    },
+    {
+      "date": "23 Nov 2026",
+      "text": "Training level plays: walk, turn, collide, tutorial prompts and music."
+    },
+    {
+      "date": "22 Nov 2026",
+      "text": "Whole game program decompiled and described: 22,217 of 22,217 functions."
+    },
+    {
+      "date": "22 Nov 2026",
+      "text": "First native boot to the title screen and menus."
+    }
+  ]
+}
