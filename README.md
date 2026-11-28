@@ -28,7 +28,7 @@
 _Last updated 28 Nov 2026._
 
 - **28 Nov 2026** · Test build moved to candidate 4: the HUD stays when player 2 joins, the SPU work costs 20% less CPU, and new shaders compile off the main thread.
-- **28 Nov 2026** · Root cause of a rare freeze found: a PS3 vector-unit mode the port never switched on. The fix is in the test build; its proof run is under way.
+- **28 Nov 2026** · Rare freeze fixed and proven: a PS3 vector-unit mode the port never switched on. A control run without the fix hit the fault at the predicted spot; the test build never did.
 - **28 Nov 2026** · Frame rate back from 13.7 to 31 fps: a debug check was reading from GPU upload memory every frame.
 - **28 Nov 2026** · First native results screen after a full timed match, then a clean 10-minute split-screen match.
 - **23 Nov 2026** · Training level plays: walk, turn, collide, tutorial prompts and music.

@@ -214,7 +214,7 @@
     },
     {
       "date": "28 Nov 2026",
-      "text": "Root cause of a rare freeze found: a PS3 vector-unit mode the port never switched on. The fix is in the test build; its proof run is under way."
+      "text": "Rare freeze fixed and proven: a PS3 vector-unit mode the port never switched on. A control run without the fix hit the fault at the predicted spot; the test build never did."
     },
     {
       "date": "28 Nov 2026",
