@@ -93,6 +93,28 @@ For the normal local Hero, the 01.50 static analysis resolves six indirect `Atta
 
 In run 231, P2 walked 22.116 ft in one life to a planned Nemesis in Island Outpost Team Death Match, Island Battle. The aircraft was stationary at its pad before the attempts. The admitted Circle input left P2 on foot through flip 12,360. An acknowledged Square command led to entry in the same planned pilot seat at flip 16,387, confirmation at 16,388 and continuous occupancy through 16,389. All three wheel contacts were fresh on the two final mounted samples. The occupied-seat control remains open because the other local player was at the opposite base.
 
+### Query indexed boarding evidence
+
+The local knowledge index stores closed, replayed boarding attempts. Each result shows the admitted button, slot, pad port, life epoch, seat and bounded outcome. It links the original observer, native log, attempt receipt and archived target declaration by local path and SHA-256. The scene fields come from at least two distinct original Game Options screenshots. [Knowledge CLI](../tools/game_control/knowledge.py)
+
+```powershell
+python -B -m tools.game_control knowledge boarding 231
+python -B -m tools.game_control knowledge boarding 233
+python -B -m tools.game_control knowledge run 233
+```
+
+Run 231's two entries belong to P2 on port 1. Run 233 records P1 on port 0 entering the seat with Square at flip 8,090, with confirmation through 8,092. Both runs record life epoch 1 within their own run and slot. The index identifies the target intent as `caller_declared` and reports `timing_verified: false`. The archived target IDs match the native samples. The capture establishes the result of the admitted input, while the archived host timestamp lacks an authenticated link to publication.
+
+To populate your own copy, use a run-specific build manifest matching the archived observer and executable. `$hashes` is the `sha256.txt` next to the closed `observer.jsonl`, `native.log`, `launch.json` and `normal-close.json`. `$setupGate` records the original Options screenshots, picture bounds and hashes. Supply the independently reviewed SHA-256 of that gate as `$setupGateSha256`. `$precommit` is the separate archived target declaration.
+
+```powershell
+python -B -m tools.game_control knowledge --run-db $localEvidenceDb ingest-run $number --observer $observerJsonl --build-manifest $buildManifest
+python -B -m tools.game_control knowledge --run-db $localEvidenceDb ingest-boarding $number --receipt $boardingReceipt --hashes $hashes --setup-gate $setupGate --setup-gate-sha256 $setupGateSha256 --precommit $precommit --round-start-flip $roundStart
+python -B -m tools.game_control knowledge --run-db $localEvidenceDb boarding $number
+```
+
+For an older receipt without the `expected_button` field, pass the independently recorded button with `--expected-button`.
+
 ## Trace a rendering problem
 
 ```powershell

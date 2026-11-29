@@ -3,7 +3,10 @@
 import argparse
 import ast
 import csv
+from dataclasses import asdict
+from datetime import datetime
 import hashlib
+from io import BytesIO, TextIOWrapper
 import json
 import math
 import os
@@ -1429,7 +1432,9 @@ class NativeEvidence:
             'hook_counts':dict(self.conn.execute(
             'SELECT kind,count(*) FROM events WHERE run=? GROUP BY kind',(run_id,))),
             'sample_count':self.conn.execute('SELECT coalesce(sum(records),0) FROM sample_buckets WHERE run=?',
-                                             (run_id,)).fetchone()[0]}
+                                             (run_id,)).fetchone()[0],
+            'boarding_outcomes':[dict(outcome=record['outcome'], button=record['admitted_button'],
+                                      flip=record['admission_after_flip']) for record in self.boarding(run_id)]}
 
     def events(self, run_id, *, start_flip=0, end_flip=None, kind=None, symbol=None, limit=50, offset=0):
         end = _end_flip(start_flip,end_flip)
@@ -1490,6 +1495,13 @@ class NativeEvidence:
             return []
         return [dict(row) | {'measurement':json.loads(row['measurement']),'static_field_references':references,'guest_pc':None}
                 for row in self.conn.execute('SELECT * FROM flight_measurements WHERE run=? ORDER BY start_flip',(run_id,))]
+
+    def boarding(self, run_id):
+        """Return separately replayed outcomes, without creating observer hook rows."""
+        if not self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='boarding_attempts'").fetchone():
+            return []
+        return [json.loads(row['evidence']) for row in self.conn.execute(
+            'SELECT evidence FROM boarding_attempts WHERE run=? ORDER BY ack_offset',(run_id,))]
 
 
 def ingest_flight_measurement(run, receipt, *, db_path=DEFAULT_RUN_DB):
@@ -1575,6 +1587,228 @@ def ingest_flight_measurement(run, receipt, *, db_path=DEFAULT_RUN_DB):
         conn.close()
 
 
+def _boarding_sources(hashes, paths):
+    """Snapshot original archived files and check them against the owner's SHA list."""
+    root = hashes.parent.resolve()
+    manifest = hashes.read_bytes()
+    pins = {}
+    for line in manifest.decode('utf-8-sig').splitlines():
+        match = re.fullmatch(r'([a-fA-F0-9]{64})\s+(.+)',line.strip())
+        if not match or match[2] in pins:
+            raise ValueError('Invalid or duplicate entry in the boarding SHA manifest')
+        pins[match[2]] = match[1].lower()
+    data = {}
+    sources = {'hashes':{'path':str(hashes),'sha256':hashlib.sha256(manifest).hexdigest()}}
+    for name,path in paths.items():
+        member = path.resolve().relative_to(root).as_posix()
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        if pins.get(member) != digest:
+            raise ValueError(f'Boarding source fingerprint differs for {name}')
+        data[name] = raw
+        sources[name] = {'path':str(path),'sha256':digest}
+    return data,sources
+
+
+def _boarding_setup_images(run, setup_gate, expected_sha256):
+    """Bind two distinct originals to the independently pinned run gate."""
+    raw = setup_gate.read_bytes()
+    gate_digest = hashlib.sha256(raw).hexdigest()
+    if not isinstance(expected_sha256,str) or gate_digest != expected_sha256.lower():
+        raise ValueError('Setup gate differs from the independently pinned SHA-256')
+    doc = json.loads(raw)
+    lists = [doc[key] for key in ('matches','frames') if key in doc]
+    if (type(doc.get('run')) is not int or doc['run'] != run or len(lists) != 1
+            or not isinstance(lists[0],list) or len(lists[0]) < 2):
+        raise ValueError('Setup gate must identify this run and at least two original captures')
+    paths,indices,digests = set(),set(),set()
+    images = []
+    for match in lists[0]:
+        path = Path(match['path']).resolve()
+        frame = re.fullmatch(rf'run-{run}-t(\d+)\.png',path.name)
+        if frame is None:
+            raise ValueError('Setup capture filename identifies a different run')
+        index = int(frame[1])
+        if 'elapsed' in match and (type(match['elapsed']) is not int or match['elapsed'] != index):
+            raise ValueError('Setup capture index disagrees with the original gate evidence')
+        image = path.read_bytes()
+        digest = hashlib.sha256(image).hexdigest()
+        if digest != match['sha256'].lower():
+            raise ValueError('Setup capture bytes disagree with the original gate evidence')
+        if path in paths or index in indices or digest in digests:
+            raise ValueError('Setup captures must have distinct paths, indices and digests')
+        rect = match.get('rect')
+        if rect is not None and (not isinstance(rect,list) or len(rect)!=4 or any(type(n) is not int for n in rect)):
+            raise ValueError('Invalid setup capture rectangle')
+        paths.add(path)
+        indices.add(index)
+        digests.add(digest)
+        images.append((image,rect,{'path':str(path),'sha256':digest,'capture_index':index}))
+    return images,gate_digest
+
+
+def _boarding_scene(run, setup_gate, expected_sha256):
+    """Read matching original Game Options captures, never configured host fields."""
+    from rapidocr import RapidOCR
+    from .round_preflight import RoundCase, _options, _picture
+
+    images,gate_digest = _boarding_setup_images(run,setup_gate,expected_sha256)
+    reader = RapidOCR(params={'Global.log_level':'error','EngineConfig.onnxruntime.intra_op_num_threads':2,
+                              'EngineConfig.onnxruntime.inter_op_num_threads':1})
+    shots = []
+    fields = []
+    for image,rect,source in images:
+        observed = _options(_picture(image,rect),reader)
+        if observed.get('tab') != 'Game Options' or type(observed.get('time_limit_minutes')) is not int:
+            raise ValueError('Setup capture does not establish the observed Game Options')
+        case = RoundCase.from_labels(observed['map'],observed['mode'],observed['layout'])
+        fields.append({'map_id':case.map_id,'mode_id':case.mode_id,'map':observed['map'],
+                       'mode':observed['mode'],'layout':observed['layout'],
+                       'time_limit_minutes':observed['time_limit_minutes']})
+        shots.append(source)
+    if any(scene != fields[0] for scene in fields[1:]):
+        raise ValueError('Original Game Options captures disagree')
+    return fields[0] | {'scope':'observed Game Options','captures':shots,'receipt':str(setup_gate),
+                        'receipt_sha256':gate_digest}
+
+
+def _boarding_actor(record, attempt, precommit, launch, close):
+    from .boarding import _vacant_target
+
+    players = [player for player in record['players'] if player.get('slot') == attempt.slot]
+    if len(players) != 1:
+        raise ValueError('Boarding actor is ambiguous in the original observer')
+    player = players[0]
+    keys = ('pawn_id','life_epoch','network_slot','pad_port','deaths')
+    actor = {key:player.get(key) for key in keys}
+    if precommit is not None:
+        expected = {key:getattr(attempt,key) for key in ('run','round','slot','receipt_port','pre_flip','command')}
+        expected |= {'native_sequence':record['seq'],'guest_ms':record['game_ms'],
+                     'native_monotonic_us':record['monotonic_us'],'life':list(actor.values()),
+                     'pre_position':player['position'],'actual_team':player['team'],'candidate':player['boarding_target']}
+        provided = {key:precommit.get(key) for key in expected}
+        if json.dumps(provided,sort_keys=True,allow_nan=False) != json.dumps(expected,sort_keys=True,allow_nan=False):
+            raise ValueError('Boarding precommit disagrees with the actor, target or pre-action sample')
+        if attempt.expected_target is not None:
+            intended = asdict(attempt.expected_target)
+            declared = precommit.get('expected_target')
+            if declared is None:
+                candidate = _vacant_target(player,attempt.pre_flip)
+                declared = asdict(candidate) if candidate is not None else None
+            if json.dumps(declared,sort_keys=True,allow_nan=False) != json.dumps(intended,sort_keys=True,allow_nan=False):
+                raise ValueError('Archived declaration does not bind the intended pilot seat')
+        stamp = datetime.fromisoformat(precommit['precommit_utc'])
+        launched = datetime.fromisoformat(launch['launched_utc'])
+        closed = datetime.fromisoformat(close['requested_utc'])
+        if any(value.utcoffset() is None for value in (stamp,launched,closed)) or not launched <= stamp < closed:
+            raise ValueError('Declared boarding timestamp is outside the pinned launch and close interval')
+    return actor | {'team':player.get('team')}
+
+
+def ingest_boarding(run, receipt, hashes, setup_gate, round_start_flip, *, setup_gate_sha256,
+                    precommit=None, expected_button=None, round_end_flip=None, db_path=DEFAULT_RUN_DB):
+    """Replay a closed native boarding attempt before indexing its scoped outcome."""
+    from .boarding import BoardingAttempt, PilotSeat, verify_boarding
+    from .native_events import RoundBounds
+    from .observe import native_records
+
+    hashes,receipt,setup_gate = (Path(path).resolve() for path in (hashes,receipt,setup_gate))
+    root = hashes.parent
+    if setup_gate.parent != root:
+        raise ValueError('Setup gate must come from the sealed run archive')
+    paths = {'observer':root/'observer.jsonl','native_log':root/'native.log','launch':root/'launch.json',
+             'close':root/'normal-close.json','receipt':receipt}
+    if precommit is not None:
+        paths['precommit'] = Path(precommit).resolve()
+    data,sources = _boarding_sources(hashes,paths)
+    try:
+        doc = json.loads(data['receipt'])
+        if expected_button is not None and doc.setdefault('expected_button',expected_button) != expected_button:
+            raise ValueError('Expected button disagrees with the archived boarding receipt')
+        if doc.get('expected_target') is not None:
+            doc['expected_target'] = PilotSeat(**doc['expected_target'])
+        attempt = BoardingAttempt(**doc)
+        if type(attempt.run) is not int or attempt.run != run or type(run) is not int or run < 1:
+            raise ValueError('Boarding receipt identifies a different run')
+        if attempt.expected_target is not None and 'precommit' not in data:
+            raise ValueError('Caller-declared target needs its archived precommit')
+        plan = json.loads(data['precommit']) if 'precommit' in data else None
+        if 'precommit' in data and not isinstance(plan,dict):
+            raise ValueError('Expected a boarding precommit object')
+        launch = json.loads(data['launch'])
+        close = json.loads(data['close'])
+        digest = launch['sha256']
+        if (type(launch.get('run')) is not int or launch['run'] != run
+                or Path(launch['observer']).resolve() != paths['observer'] or not re.fullmatch('[A-Fa-f0-9]{64}',digest)):
+            raise ValueError('Boarding capture and executable disagree with the launch receipt')
+        if type(close.get('run')) is not int or close['run'] != run or close.get('exited') is not True:
+            raise ValueError('Boarding capture is missing its closed run receipt')
+        bounds = RoundBounds(run,attempt.round,round_start_flip,round_end_flip)
+        with NativeEvidence(db_path) as native:
+            state = native.run(run)
+            if (state is None or state['build_hash'] != digest.upper()
+                    or Path(state['observer']).resolve() != paths['observer']
+                    or state['last_sample_flip'] < attempt.through_flip):
+                raise ValueError('Index the matching native observer and executable before boarding')
+            sample = native.sample(run,attempt.pre_flip)
+            if sample is None:
+                raise ValueError('Boarding pre-action flip is missing from the run index')
+            start = native.sample(run,round_start_flip)
+            before_start = native.sample(run,round_start_flip-1) if round_start_flip else None
+            if (start is None or start['record'].get('round_live') is not True
+                    or start['record'].get('round_phase') != 11
+                    or start['record'].get('match_mode') != sample['record'].get('match_mode')
+                    or before_start is None or before_start['record'].get('round_live') is not False):
+                raise ValueError('Boarding round start disagrees with the native phase boundary')
+        record = json.loads(data['observer'][sample['byte_start']:sample['byte_end']])
+        if record != sample['record']:
+            raise ValueError('Indexed pre-action sample disagrees with the sealed observer')
+        actor = _boarding_actor(record,attempt,plan,launch,close)
+        with TextIOWrapper(BytesIO(data['observer']),encoding='utf-8-sig') as observer:
+            result = verify_boarding(native_records(observer),BytesIO(data['native_log']),attempt,bounds)
+        if result.outcome == 'unknown' or result.requested_hold_met is False and result.outcome != 'stayed_on_foot':
+            raise ValueError('Boarding verifier did not establish the claimed observation')
+        scene = _boarding_scene(run,setup_gate,setup_gate_sha256)
+    except (AttributeError,KeyError,TypeError) as error:
+        raise ValueError(f'Malformed boarding evidence: {error}') from error
+
+    evidence = asdict(result) | {
+        'run':run,'round':attempt.round,'slot':attempt.slot,'actor':actor,'scene':scene,
+        'build_hash':digest.upper(),'command':attempt.command,'ack_log_offset':attempt.ack_log_offset,
+        'pre_flip':attempt.pre_flip,'through_flip':attempt.through_flip,'round_start_flip':round_start_flip,
+        'round_end_flip':round_end_flip,'sources':sources,
+        'round_start_source_line':start['source_line'],
+        'target_intent':'caller_declared' if attempt.expected_target is not None else 'native_selection',
+        'precommit':None if plan is None else {'declared_utc':plan['precommit_utc'],'timing_verified':False,
+            'association':plan.get('association'),
+            'scope':'Archived identity matches the native sample. The host timestamp has no authenticated publication clock join.'},
+        'scope':'Bounded native boarding observation. Approach and occupied-seat controls are separate.',
+    }
+    row = (run,sources['native_log']['sha256'],attempt.ack_log_offset,_json(evidence))
+    conn = sqlite3.connect(db_path,timeout=15)
+    try:
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if conn.execute('PRAGMA application_id').fetchone()[0] != _RUN_APP_ID:
+                raise ValueError('Expected the same native evidence database at commit')
+            binding = conn.execute('SELECT observer,build_hash,file_id,last_sample_flip FROM runs WHERE run=?',
+                                   (run,)).fetchone()
+            if (not binding or binding[:3] != (state['observer'],state['build_hash'],state['file_id'])
+                    or binding[3] < attempt.through_flip):
+                raise ValueError('Native observer binding changed before boarding commit')
+            conn.execute("""CREATE TABLE IF NOT EXISTS boarding_attempts(run INTEGER, log_sha256 TEXT,
+                ack_offset INTEGER, evidence TEXT, PRIMARY KEY(run,ack_offset), UNIQUE(log_sha256,ack_offset))""")
+            prior = conn.execute("""SELECT * FROM boarding_attempts WHERE (run=? OR log_sha256=?)
+                                     AND ack_offset=?""",row[:3]).fetchall()
+            if prior and prior != [row]:
+                raise ValueError('Boarding admission is already indexed with different evidence or another run')
+            if not prior:
+                conn.execute('INSERT INTO boarding_attempts VALUES(?,?,?,?)',row)
+        return {'run':run,'new_attempts':conn.total_changes,'outcome':result.outcome}
+    finally:
+        conn.close()
+
+
 def _end_flip(start, end):
     if type(start) != int or start < 0 or end is not None and (type(end) != int or end < start):
         raise ValueError('Invalid flip range')
@@ -1620,6 +1854,17 @@ def main(argv=None):
     flight = commands.add_parser('ingest-flight-measurement')
     flight.add_argument('run',type=int)
     flight.add_argument('--receipt',type=Path,required=True)
+    commands.add_parser('boarding',help='list verified native boarding attempts').add_argument('run',type=int)
+    boarding = commands.add_parser('ingest-boarding',help='replay the sealed sources of a boarding attempt')
+    boarding.add_argument('run',type=int)
+    boarding.add_argument('--receipt',type=Path,required=True)
+    boarding.add_argument('--hashes',type=Path,required=True,help='run archive sha256.txt')
+    boarding.add_argument('--setup-gate',type=Path,required=True,help='reviewed original Game Options captures')
+    boarding.add_argument('--setup-gate-sha256',required=True,help='independently pinned setup gate digest')
+    boarding.add_argument('--precommit',type=Path)
+    boarding.add_argument('--expected-button',choices=('SQUARE','CIRCLE'),help='declare the button of an older receipt')
+    boarding.add_argument('--round-start-flip',type=int,required=True)
+    boarding.add_argument('--round-end-flip',type=int)
     sample = commands.add_parser('sample')
     sample.add_argument('run',type=int)
     sample.add_argument('flip',type=int)
@@ -1660,7 +1905,11 @@ def main(argv=None):
                             db_path=args.run_db,max_records=args.max_records,through_flip=args.through_flip)
     elif args.cmd == 'ingest-flight-measurement':
         result = ingest_flight_measurement(args.run,args.receipt,db_path=args.run_db)
-    elif args.cmd in ('run','events','samples','sample','measurements'):
+    elif args.cmd == 'ingest-boarding':
+        result = ingest_boarding(args.run,args.receipt,args.hashes,args.setup_gate,args.round_start_flip,
+                                 setup_gate_sha256=args.setup_gate_sha256,precommit=args.precommit,expected_button=args.expected_button,
+                                 round_end_flip=args.round_end_flip,db_path=args.run_db)
+    elif args.cmd in ('run','events','samples','sample','measurements','boarding'):
         with NativeEvidence(args.run_db) as native:
             if args.cmd == 'run':
                 result = native.run(args.run)
@@ -1668,6 +1917,8 @@ def main(argv=None):
                 result = native.sample(args.run,args.flip)
             elif args.cmd == 'measurements':
                 result = native.measurements(args.run,symbol=args.symbol)
+            elif args.cmd == 'boarding':
+                result = native.boarding(args.run)
             else:
                 filters = dict(start_flip=args.start_flip,end_flip=args.end_flip,limit=args.limit,offset=args.offset)
                 if args.cmd == 'events':
