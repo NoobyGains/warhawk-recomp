@@ -1,5 +1,6 @@
 import csv
 from collections import Counter
+from dataclasses import asdict, replace
 import hashlib
 import json
 import os
@@ -7,9 +8,12 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from .knowledge import (Knowledge, NativeEvidence, build_index, ingest_run, ingest_flight_measurement,
-                        index_dispatch, index_dispatch_phases, DISPATCH_PHASES, RUNTIME_EDGES, _OBSERVER_BUILD)
+from .knowledge import (Knowledge, NativeEvidence, build_index, ingest_run, ingest_flight_measurement, ingest_boarding,
+                        index_dispatch, index_dispatch_phases, DISPATCH_PHASES, RUNTIME_EDGES, _OBSERVER_BUILD,
+                        _boarding_setup_images)
+from .test_boarding import pad_log, trace
 
 
 def tsv(path, fields, rows):
@@ -352,6 +356,149 @@ class NativeIndexTests(unittest.TestCase):
         write_json(receipt,doc)
         with self.assertRaisesRegex(ValueError,'prefix'):
             ingest_flight_measurement(42,receipt,db_path=self.db)
+
+    def boarding_fixture(self, run=42):
+        folder = self.root/f'run-{run}'
+        folder.mkdir()
+        observer = folder/'observer.jsonl'
+        build = folder/f'run-{run}-build.json'
+        launch = folder/'launch.json'
+        log = folder/'native.log'
+        receipt = folder/'attempt.json'
+        precommit = folder/'precommit.json'
+        hashes = folder/'sha256.txt'
+        gate = folder/'setup-gate.json'
+        pad,attempt = pad_log()
+        attempt = replace(attempt,run=run)
+        records = trace()
+        for row in records:
+            row['players'][0].update(team=0,position=[1,2,3])
+        inactive = records[0] | {'flip':99,'seq':99,'monotonic_us':99*33000,'round_live':False,'round_phase':4}
+        observer.write_text(''.join(json.dumps(row)+'\n' for row in [inactive,*records]),encoding='utf8')
+        log.write_bytes(pad.getvalue())
+        doc = asdict(attempt)
+        write_json(receipt,doc)
+        readout = records[1]
+        actor = readout['players'][0]
+        commit = {key:doc[key] for key in ('run','round','slot','receipt_port','pre_flip','command')}
+        commit |= {'native_sequence':readout['seq'],'guest_ms':readout['game_ms'],
+                   'native_monotonic_us':readout['monotonic_us'],'candidate':actor['boarding_target'],
+                   'life':[actor[key] for key in ('pawn_id','life_epoch','network_slot','pad_port','deaths')],
+                   'actual_team':actor['team'],'pre_position':actor['position'],
+                   'precommit_utc':'2001-01-01T00:00:00+00:00'}
+        write_json(precommit,commit)
+        write_json(launch,{'run':run,'sha256':_OBSERVER_BUILD,'observer':str(observer),
+                           'launched_utc':'2000-12-31T23:59:59+00:00'})
+        write_json(folder/'normal-close.json',{'run':run,'exited':True,'requested_utc':'2001-01-01T00:00:10+00:00'})
+        write_json(build,{'run':run,'sha256':_OBSERVER_BUILD,'environment':['PORT_SPLIT_OBSERVER='+str(observer)]})
+        self.boarding_pins(folder)
+        ingest_run(run,observer,build,db_path=self.db)
+        return receipt,hashes,gate,precommit
+
+    @staticmethod
+    def boarding_pins(folder):
+        sources = ('observer.jsonl','native.log','launch.json','normal-close.json','attempt.json','precommit.json')
+        (folder/'sha256.txt').write_text(''.join(f'{hashlib.sha256((folder/name).read_bytes()).hexdigest()}  {name}\n'
+                                               for name in sources),encoding='utf8')
+
+    def test_boarding_ingest_replay_dispute_and_copied_source(self):
+        receipt,hashes,gate,precommit = self.boarding_fixture()
+        settings = {'setup_gate_sha256':'0'*64,'db_path':self.db}
+        with patch('tools.game_control.knowledge._boarding_scene',return_value={'map_id':'multi01'}) as scene:
+            args = (42,receipt,hashes,gate,100)
+            self.assertEqual(ingest_boarding(*args,precommit=precommit,**settings)['new_attempts'],1)
+            self.assertEqual(ingest_boarding(*args,precommit=precommit,**settings)['new_attempts'],0)
+            with NativeEvidence(self.db) as query:
+                result, = query.boarding(42)
+                self.assertEqual((result['outcome'],result['admitted_button'],result['entered_flip']),
+                                 ('boarded','CIRCLE',104))
+                self.assertEqual(result['actor']['life_epoch'],1)
+                self.assertEqual(result['target_intent'],'caller_declared')
+                self.assertFalse(result['precommit']['timing_verified'])
+                self.assertEqual(result['scene']['map_id'],'multi01')
+                self.assertEqual(result['sources']['receipt']['path'],str(receipt))
+                self.assertEqual(query.run(42)['boarding_outcomes'],[{'outcome':'boarded','button':'CIRCLE','flip':103}])
+                self.assertEqual(query.events(42),[])
+            scene.return_value = {'map_id':'multi03'}
+            with self.assertRaisesRegex(ValueError,'already indexed'):
+                ingest_boarding(*args,precommit=precommit,**settings)
+            copied_receipt,copied_hashes,copied_gate,copied_precommit = self.boarding_fixture(run=43)
+            with self.assertRaisesRegex(ValueError,'another run'):
+                ingest_boarding(43,copied_receipt,copied_hashes,copied_gate,100,
+                                precommit=copied_precommit,**settings)
+            with NativeEvidence(self.db) as query:
+                self.assertEqual(query.boarding(42),[result])
+                self.assertEqual(query.boarding(43),[])
+
+    def test_boarding_rejects_bad_source_bad_precommit_and_unsupported_button(self):
+        receipt,hashes,gate,precommit = self.boarding_fixture()
+        args = (42,receipt,hashes,gate,100)
+        settings = {'setup_gate_sha256':'0'*64,'db_path':self.db}
+        with self.assertRaisesRegex(ValueError,'archived precommit'):
+            ingest_boarding(*args,**settings)
+        with self.assertRaisesRegex(ValueError,'Expected button disagrees'):
+            ingest_boarding(*args,precommit=precommit,expected_button='SQUARE',**settings)
+        with self.assertRaisesRegex(ValueError,'native phase boundary'):
+            ingest_boarding(42,receipt,hashes,gate,99,precommit=precommit,**settings)
+        doc = json.loads(precommit.read_bytes())
+        attempt = json.loads(receipt.read_bytes())
+        other_target = attempt['expected_target'] | {'entity_id':123}
+        write_json(receipt,attempt | {'expected_target':other_target})
+        self.boarding_pins(precommit.parent)
+        with self.assertRaisesRegex(ValueError,'does not bind the intended pilot seat'):
+            ingest_boarding(*args,precommit=precommit,**settings)
+        write_json(receipt,attempt)
+        write_json(precommit,doc | {'precommit_utc':'2001-01-02T00:00:00+00:00'})
+        self.boarding_pins(precommit.parent)
+        with self.assertRaisesRegex(ValueError,'outside the pinned launch and close interval'):
+            ingest_boarding(*args,precommit=precommit,**settings)
+        write_json(precommit,doc)
+        self.boarding_pins(precommit.parent)
+        doc['life'][1] += 1
+        write_json(precommit,doc)
+        with self.assertRaisesRegex(ValueError,'source fingerprint'):
+            ingest_boarding(*args,precommit=precommit,**settings)
+        self.boarding_pins(precommit.parent)
+        with self.assertRaisesRegex(ValueError,'precommit disagrees'):
+            ingest_boarding(*args,precommit=precommit,**settings)
+        doc = json.loads(receipt.read_bytes())
+        doc['receipt_port'] = 'bad'
+        write_json(receipt,doc)
+        self.boarding_pins(precommit.parent)
+        with self.assertRaisesRegex(ValueError,'native pad receipt port|PadReceipt port'):
+            ingest_boarding(*args,precommit=precommit,**settings)
+        with NativeEvidence(self.db) as query:
+            self.assertEqual(query.boarding(42),[])
+
+    def test_boarding_gate_uses_two_distinct_pinned_originals(self):
+        def capture(name, contents):
+            path = self.root/name
+            path.write_bytes(contents)
+            return {'path':str(path),'sha256':hashlib.sha256(contents).hexdigest()}
+
+        first = capture('run-42-t020.png',b'synthetic first capture')
+        second = capture('run-42-t021.png',b'synthetic second capture')
+        mixed = capture('run-43-t022.png',b'synthetic other run')
+        relabel = capture('run-42-t022.png',b'synthetic first capture')
+        gate = self.root/'setup-proof.json'
+
+        def pin(key, frames):
+            write_json(gate,{'run':42,key:frames})
+            return hashlib.sha256(gate.read_bytes()).hexdigest()
+
+        for key in ('matches','frames'):
+            sha256 = pin(key,[first,second])
+            images,digest = _boarding_setup_images(42,gate,sha256)
+            self.assertEqual(digest,sha256)
+            self.assertEqual([row[2]['capture_index'] for row in images],[20,21])
+        for candidates,error in (([first],'at least two'),([first,first],'distinct'),([first,relabel],'distinct'),
+                                 ([first,mixed],'different run'),([first,second | {'elapsed':22}],'index')):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError,error):
+                _boarding_setup_images(42,gate,pin('frames',candidates))
+        sha256 = pin('matches',[first,second])
+        pin('matches',[first,first])
+        with self.assertRaisesRegex(ValueError,'independently pinned SHA-256'):
+            _boarding_setup_images(42,gate,sha256)
 
     def test_transaction_rolls_back_incomplete_batch_and_rejects_rewritten_checkpoint(self):
         self.append(1,1)
