@@ -55,6 +55,8 @@ int main(int argc, char** argv) {
     std::string env_path = std::string(argv[1]) + ".env";
     SetEnvironmentVariableA("PORT_SPLIT_OBSERVER", env_path.c_str());
     SetEnvironmentVariableA("PS3_NET_LOOPBACK", "1");
+    SetEnvironmentVariableA("PS3_NET_ONLINE", nullptr);
+    SetEnvironmentVariableA("PORT_SPLIT_OBSERVER_EVERY", "1");
     SetEnvironmentVariableA("PORT_SPLIT_OBSERVER_PLAYERS", "5");
     port_split_observer_init();
     require(!port_split_observer_enabled && !output, "invalid player setting fails closed");
@@ -86,7 +88,7 @@ int main(int argc, char** argv) {
     set32(kSessionState, 3);
     memory[kRoundPhase] = 0x0B;
     memory[kMatchMode] = 0;
-    output = std::fopen(argv[1], "wb+");
+    output = open_new_output(argv[1]);
     require(output != nullptr, "output opens");
     observed_players = 3;
     on_flip(1);
