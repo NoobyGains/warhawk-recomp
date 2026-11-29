@@ -61,6 +61,63 @@ class FlightTests(unittest.TestCase):
         self.assertEqual(p.step(sample(7, x=10)).command.buttons, ("R2",))
         self.assertEqual(p.proof, {"takeoff": (90, 120)})
 
+    def test_native_mount_requires_exact_selection_and_keeps_life_and_seat(self):
+        vehicle = dict(vehicle_id=0x20000, seat_id=0x20040, entity_id=17, role=0, model_id=65,
+                       ship_state_id=1, position=[0, 0, 22], forward=[1, 0, 0], recent_wheel_contact=True)
+        target = dict(vehicle, occupant_id=0, selection_flip=100)
+        player = dict(slot=1, state="present", alive=True, health=100, pawn_id=0x10000,
+                      network_slot=5, pad_port=1, deaths=0, life_epoch=1)
+
+        def adapt(flip, *, mounted=False, actor=None, craft=None, selected=None, others=()):
+            row = dict(player, mounted=mounted, vehicle=craft, boarding_target=selected,
+                       boarding_target_valid=selected is not None) | (actor or {})
+            frame = dict(schema=1, flip=flip, game_ms=flip * 100, players=[*others, row])
+            return from_snapshot(frame, 1, run=10, round_id=1, world=FlatWorld(),
+                                 mount_target=vehicle["vehicle_id"])
+
+        for stale in (None, dict(target, selection_flip=99), dict(target, occupant_id=123),
+                      dict(target, vehicle_id=0x21000)):
+            self.assertIsNone(FlightPolicy(slot=1).step(adapt(100, selected=stale)).command)
+        self.assertIsNone(FlightPolicy(slot=1).step(adapt(100, actor={"life_epoch": None}, selected=target)).command)
+
+        for actor, craft in (({"life_epoch": 2, "pad_port": 0}, vehicle),
+                             ({"life_epoch": 2}, vehicle), ({"pad_port": 0}, vehicle),
+                             ({"life_epoch": None}, vehicle), ({"pad_port": None}, vehicle),
+                             ({}, dict(vehicle, seat_id=0x20044)),
+                             ({}, dict(vehicle, entity_id=18)), ({}, dict(vehicle, vehicle_id=0x21000))):
+            with self.subTest(actor=actor, craft=craft):
+                policy = FlightPolicy(slot=1)
+                self.assertEqual(policy.step(adapt(100, selected=target)).command.buttons, ("SQUARE",))
+                outcome = policy.step(adapt(101, mounted=True, actor=actor, craft=craft))
+                self.assertIsNone(outcome.command)
+                self.assertEqual(outcome.phase, "stopped")
+
+        policy = FlightPolicy(slot=1)
+        first = adapt(100, selected=target)
+        self.assertEqual(first.life, 0x10000)
+        self.assertEqual(policy.step(first).command.buttons, ("SQUARE",))
+        exact = policy.step(adapt(101, mounted=True, craft=vehicle))
+        self.assertEqual(exact.command.buttons, ("R2",))
+
+        others = [dict(slot=s, pawn_id=0x10100 + 4 * s, network_slot=6 + s, pad_port=s,
+                       state="present", mounted=True, vehicle=dict(vehicle, seat_id=0x30000 + 4 * s))
+                  for s in (0, 2, 3)]
+        for index, competitor in enumerate(others):
+            conflict = [*others[:index], dict(competitor, vehicle=vehicle), *others[index + 1:]]
+            policy = FlightPolicy(slot=1)
+            blocked = policy.step(adapt(100, selected=target, others=conflict))
+            self.assertIsNone(blocked.command)
+            self.assertIn("same native pilot seat", blocked.reason)
+            policy = FlightPolicy(slot=1)
+            square = policy.step(adapt(100, selected=target, others=others[:2]))
+            self.assertEqual(square.command.buttons, ("SQUARE",))
+            blocked = policy.step(adapt(101, mounted=True, craft=vehicle, others=conflict))
+            self.assertIsNone(blocked.command)
+            self.assertIn("same native pilot seat", blocked.reason)
+        policy = FlightPolicy(slot=1)
+        self.assertEqual(policy.step(adapt(100, selected=target, others=others)).command.buttons, ("SQUARE",))
+        self.assertEqual(policy.step(adapt(101, mounted=True, craft=vehicle, others=others)).command.buttons, ("R2",))
+
     def test_a_hover_climb_or_missing_contact_cannot_prove_takeoff(self):
         for rows in (
             [sample(0, z=19, mode=1, ground_contact=False), sample(1, z=40, mode=1, ground_contact=False)],
