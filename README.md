@@ -26,7 +26,7 @@ The 01.50 Ghidra export contains 22,217 catalogued PowerPC entries with nonempty
 
 ### Side tracks
 
-Work the main bar does not score: it measures only the road to a playable game. Each track has its own goal and checklist. A dashed segment is a step that is built and tested on the PC but not yet run in the game; it scores nothing until a run proves it.
+Each side track has its own goal and checklist, outside the offline playability score. A dashed segment denotes a built step pending a qualifying in-game check. [Side-track results and tracking links](docs/SIDE-TRACKS.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/tracks-dark.svg">
@@ -41,21 +41,21 @@ Work the main bar does not score: it measures only the road to a playable game. 
 
 _Goal: every byte of every game file decoded and rebuilt byte for byte_
 
-- Share of the game's 1.39 GB (unique content). Solid fill: formats that pass the strict test (every byte in a named field, each file rebuilt byte for byte from the decoded values). Lighter segment: standard audio, video and images, whose containers rebuild exactly and whose streams decode without errors; they are never merged into the strict figure. The level files are about 97% decoded but count only when they reach 100%.
+- Share of unique shipped assets by size. The solid segment counts whole files that rebuild exactly from typed fields and validated structural padding with zero unknown bytes. The lighter segment shows separately checked standard audio, video and images. In the unique NGP subset, typed fields cover 97.99% and typed fields plus validated padding cover 99.93%. Unresolved bytes fell from 253,316 to 179,256 across 29 unique NGP packages.
 
-#### Collision and navigation — 60%
+#### Collision and navigation — 80%
 
 _Goal: the scripted player finds its way around every map, up ladders and to the aircraft_
 
 | | Step | Evidence |
 |:-:|---|---|
-| ✅ | Level collision decoded from the game files | all five multiplayer maps; triangles, bounds and the grid self-check clean |
+| ✅ | Level collision decoded from the game files | five base maps and two expansion maps in the offline atlas |
 | ✅ | Checked against the game's own collision query | run 209: 907 of 912 free distances within half a unit |
 | ✅ | Ladders and drops in the walkable grid | ladders read from the game's ladder volumes (40 of 40 on Island Outpost); fall limits from the landing code |
-| ⬜ | The scripted player routes around walls in a run | next hunt, with a line-of-sight check |
-| ⬜ | The scripted player walks to an aircraft and boards it | route planned for every aircraft pad; not run yet |
+| ✅ | The scripted player routes around walls in a run | run 230 P2: walked 191.92 ft around a parapet blocking the 146.28 ft direct path |
+| ⬜ | The scripted player walks to an aircraft and boards it | an end-to-end scripted approach and boarding sequence remains open |
 
-#### Frame rate above 30 — 33%
+#### Frame rate above 30 — 58%
 
 _Goal: 60 fps in the Training level and in split-screen_
 
@@ -63,22 +63,22 @@ _Goal: 60 fps in the Training level and in split-screen_
 |:-:|---|---|
 | ✅ | The 30 fps limit located | the game's own frame limiter; lifting it worked in runs 206 and 207 |
 | ✅ | The cost of an uncapped frame measured | runs 210 and 211: Training about 36 fps, split by thread |
-| 🔧 | A frame-rate limit option | in test build 8b, switched off; not run with it on yet |
-| 🔧 | Speed patches for SPU and PPU float code | measurement build ready; correctness run in progress |
-| ⬜ | 60 fps in the Training level | 36 fps today |
-| ⬜ | 60 fps in split-screen | about 30 fps today |
+| ✅ | A frame-rate limit option | 8b main menu: 16.00 vs 59.97 guest flips/s at 16 and 60 caps; gameplay pending |
+| ◐ | Speed patches for SPU and PPU float code | runs 218–219: 44.79 to 52.94 Training flips/s; float equivalence verified through loading only |
+| ⬜ | 60 fps in the Training level | about 36 fps baseline in runs 210 and 211; sustained 60 in active Training is open |
+| ⬜ | 60 fps in split-screen | about 30 fps in archived two-player matches; sustained 60 is open |
 
-#### PC features — 0%
+#### PC features — 40%
 
 _Goal: mouse look, key bindings, field of view, ultrawide and upscaling working in the game_
 
 | | Step | Evidence |
 |:-:|---|---|
 | 🔧 | Raw mouse look and key bindings | in test build 8b, switched off; a hand test at the keyboard is next |
-| 🔧 | Field-of-view setting | in test build 8b, switched off; an on/off test run is queued |
+| ✅ | Field-of-view setting | 8b on-foot Training: 80.25° to 100° horizontal FOV at a matched camera pose |
 | ⬜ | Ultrawide (Hor+) | plan written; the game-side half is prepared |
 | ⬜ | Upscaling | plan written |
-| ⬜ | Settings in the launcher | opt-in start file prepared |
+| ✅ | Settings in the launcher | packaged launcher CLI set 16 fps at the title screen despite an inherited cap of 60 |
 
 ✅ proven · ◐ half · 🔧 built and tested on the PC, not yet run in the game (scores 0) · ⬜ not yet
 <!-- TRACKS:END -->
@@ -90,9 +90,10 @@ _Goal: mouse look, key bindings, field of view, ultrawide and upscaling working 
 <!-- CHANGES:START -->
 _Last updated 29 Nov 2026._
 
-- **29 Nov 2026** · Sky slabs fixed at the spot where they showed: on the blue base's helipad the flat and then blocky cloud slabs are gone, with soft clouds in their place, in two test runs. The cloud picture is stored tiled and was copied row by row; the fix fills it the way the game lays it out. The washed-out sky tint and the bright white ground markings are still open.
-- **28 Nov 2026** · Game data decoding: about 82% of the game's data by size is decoded and checked. About 62% passes the strict test (every byte belongs to a named field, and each file rebuilds byte for byte from the decoded values): textures, level graphics, shaders, sound banks, map scripts, language tables and the small data formats. Another 20% is standard audio, video and images, whose containers rebuild exactly and whose streams decode without errors. The level files are 99.9% decoded and already rebuild byte for byte; about 0.25 MB is still being worked out. Only the decoders and format notes stay in the project; no game data is published.
-- **28 Nov 2026** · Level collision decoded from the game files and checked against the game itself: in a test run the port asked the game's own collision code how far each way was clear, and 907 of 912 answers match the decoded collision to within half a unit. Ladders are decoded too, so the scripted player can plan routes up to every aircraft pad instead of walking into walls.
+- **29 Nov 2026** · Side-track checks advanced. A scripted player walked around a parapet, the native menu followed both tested frame caps, and the Training field-of-view override matched the expected world projection. A new scan resolved 74,060 previously unknown bytes across 29 unique NGP packages. [Results and tracking](docs/SIDE-TRACKS.md)
+- **29 Nov 2026** · Soft clouds replaced the flat cloud slabs in two tests on the blue base's helipad. The change corrected how tiles were copied into the cloud image. Run 221 still shows hard-edged dark shapes in both split-screen flight views. Sky tint and bright ground markings are also open.
+- **28 Nov 2026** · Initial asset census found about 62% by size in strictly decoded files and another 20% in separately verified standard media. The NGP level packages rebuilt byte for byte with about 0.25 MB of preserved unknowns. The current census uses unique shipped assets and reports these categories separately in the side-track notes.
+- **28 Nov 2026** · Decoded collision matched 907 of 912 native distance queries to within half a unit in run 209. The offline navigation grid also uses decoded ladder volumes.
 - **28 Nov 2026** · PC features built into a test build, switched off by default: raw mouse look on foot, key bindings, a field-of-view setting and a frame-rate limit option. First runs and a hand test at the keyboard are next.
 - **28 Nov 2026** · Flash frames fixed and proven in both shader modes. The game rewrites some shader programs after the port has recorded a draw, so the replay used the new program with the old draw's settings. The port now compiles each draw from a copy taken when the draw is recorded. In an on/off pair of runs the fix showed no odd frames during play and the build without it showed 67, and a third run with the asynchronous shader setting the launcher uses showed none either. The launcher build now has the fix.
 - **28 Nov 2026** · Frame rate measured with the game's 30 fps limit switched off: menus run at over 500 fps, the Training level at about 36. The limit is not what holds play back: each frame's processor work is, mostly waiting for SPU jobs. A frame-rate option and the first speed patches are being tested next. PC features in progress: raw mouse look, key bindings and a field-of-view setting.
@@ -144,7 +145,7 @@ _Last updated 29 Nov 2026._
 
 | | Check | Evidence |
 |:-:|---|---|
-| 2/147 | Map, mode and layout combinations playing through round end | Island Outpost: Team Death Match (Island Battle) and Death Match (Main Base) |
+| 2/147 | Five-minute map, mode and layout combinations playing through round end | Island Outpost Team Death Match: Island Battle (run 168) and Dogfight (run 221) |
 | ⬜ | Three and four player split-screen | not tried |
 | ◐ | Settings and stats save and reload | settings save and reload; stats not checked |
 
