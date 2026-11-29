@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from . import aircraft_routes
 from .__main__ import main as dispatcher
 from .aircraft_routes import CERTIFIED_ISLAND_SOURCE, AircraftApproach, main, rank_aircraft_approaches
 from .boarding_route import WalkingActor
@@ -112,7 +113,7 @@ class AircraftRouteTests(unittest.TestCase):
         _, _, alternate, args = self.cli_setup()
         world = World()
         first, second = StringIO(), StringIO()
-        with patch('tools.game_control.aircraft_routes.load_local_world', return_value=world):
+        with patch.object(aircraft_routes, 'load_local_world', return_value=world):
             with redirect_stdout(first):
                 self.assertEqual(main(args), 0)
             self.assertFalse(world.goals)
@@ -136,7 +137,7 @@ class AircraftRouteTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 2)
         frame['layout_id'] = 'tdm2'
         capture.write_text(json.dumps(frame)+'\n', encoding='utf8')
-        with redirect_stdout(StringIO()) as out, patch('tools.game_control.aircraft_routes.load_local_world') as terrain:
+        with redirect_stdout(StringIO()) as out, patch.object(aircraft_routes, 'load_local_world') as terrain:
             self.assertEqual(main(args), 0)
         self.assertFalse(terrain.called)
         self.assertEqual(json.loads(out.getvalue())['required']['status'], 'native_actor_unavailable')
