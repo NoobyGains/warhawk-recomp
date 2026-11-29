@@ -2,6 +2,7 @@
 Symptom: fix-list item "the game picture fills only the top-left two thirds of its window on the 150 percent screen" (runs 140/141). Two separate causes. (1) NOT a game fault: the runner's PNGs are captured by a system-DPI-aware pwsh from a DPI-unaware game window (PS3_WINDOW_DPI=0): GetWindowRect returns the scaled size 1944x1139 but PrintWindow paints the window unscaled (1296x759) in the top-left of that bitmap; run-140-t060.png has its title bar ending at x~1296 of 1944, and a stand-in unaware window reproduced the same 984x599-for-656x399 bitmap on this PC (capture-fix\test-capture.ps1, fixed in the lane's WinShotDpi.cs, not part of this patch). (2) A real, smaller defect found on the way (patch 0022 note: "a windowed mode that keeps the aspect on resize was not done"): the ordinary window is WS_OVERLAPPEDWINDOW with no WM_SIZE handling, the swap chain is 1280x720 with the default DXGI stretch scaling, so a resized or maximised window shows the picture STRETCHED (aspect lost), nothing re-fits after a move to a screen of another DPI (no WM_DPICHANGED), and the client area is exactly 1280x720 only when the window opens on a screen of the system DPI; in an unaware process on a 150 percent 1080p screen the 1296x759 window is 1944x1139 real pixels, bigger than the screen.
 Fix: libs/video/rsx_d3d12_backend.c, windowed mode only (PS3_WINDOW_LETTERBOX=0 restores the old window exactly): the swap chain stays the game's size and is made for a child "view" window (the child that borderless mode already used, now shared through d3d12_make_view_window); the parent is black with WS_CLIPCHILDREN; d3d12_wndproc handles WM_SIZE by re-fitting the child to the largest centred rectangle of the picture's aspect inside the client area (d3d12_layout_view, ps3_window_fit_rect; a minimised 0x0 client keeps the last rectangle), and WM_DPICHANGED by taking the rectangle Windows suggests (Microsoft's high-DPI pattern, https://learn.microsoft.com/en-us/windows/win32/hidpi/wm-dpichanged; a nested WM_DPICHANGED caused by that SetWindowPos is ignored, a known pitfall for windows that straddle two screens) which re-fits through WM_SIZE; d3d12_window_size_to_fit makes the client exactly the render size whatever DPI the window opened at (frame measured from the window itself) and, only with PS3_WINDOW_CLAMP=1, shrinks it at the picture's aspect when the monitor's work area is too small (ps3_window_clamp_client; OFF by default: the client stays exactly 1280x720 and a window that does not fit a small screen extends past it, as the lead asked for stable measurements). No ResizeBuffers, no render-thread or GPU-resource change: a resize never touches a back buffer (the alternative, the Resistance fork's ResizeBuffers plus a letterbox blit pass, is heavier and was not needed). libs/video/window_layout.h: ps3_window_letterbox_wanted, ps3_window_client_usable, ps3_window_clamp_client (pure).
 Check: libs/video/tests/test_window_layout.c: +7,091 checks (29,451 total) for the switch, the usable-client rule, the picture rectangle for 1000x800, 500x900, 1920x969, 3840x2063 clients and a clamp sweep. libs/video/tests/test_window_create.c: new modes letterbox (39 checks on a real window made by create_window: client exactly 1280x720 at 1:1; child is a WS_CHILD of a WS_CLIPCHILDREN parent; after set_client 1000x800 / 500x900 / 1600x900 / 1280x720 the child is the fitted rectangle and inside the client area; minimise keeps a real child rectangle and restore re-fits; a synthetic WM_DPICHANGED rectangle is taken and re-fitted; title text on the parent) and nolbox (10 checks: PS3_WINDOW_LETTERBOX=0 gives no child, no WS_CLIPCHILDREN, WM_DPICHANGED ignored); existing pos (7) and borderless (11, covers the monitor 0.3 s) still pass after the shared child helper. Run on this PC with clang-cl, the window on DISPLAY2, no GPU, not the game (lane pc-shell, 28 Nov 2026). With the re-fit disabled the letterbox test fails ("client 1000x800: child 0,0 1280x720, wanted 0,119 1000x562"). git apply --check passes on the run131 toolkit (the tree the builder replays: pinned d81c393 plus 67 patches, final tree 40d8b6a9) and on the older integration tree (work\port-0150\ps3recomp, 0f21b16); the window tests were also run on the run131 tree. test_window_create letterbox and pos assert per-monitor DPI awareness and an exact 1280x720 client, so they fail by design when PS3_WINDOW_DPI=0 is in the environment (not a regression: unset it to run them). NOT RUN: a swap chain presenting into the child window of an ordinary window with a GPU (borderless mode had the same gap), PrintWindow of such a window, the keyboard in it. Integration: look at (a) the picture appears (not black) and the title-bar FPS still updates, (b) run PNGs from PrintWindow still show the picture through the child, (c) keys still work (the pad code only needs the foreground window to belong to the process), (d) maximise the window once: bars, not stretch. PS3_WINDOW_LETTERBOX=0 is the off switch. The clamp (PS3_WINDOW_CLAMP=1) changes only the window rectangle: the swap chain is created from the game's width and height (init_d3d12: sc_desc.Width/Height = the render size, never the client area) and DXGI stretches it into the child window, so even with the clamp on the render size does not change; screenshot sizes would. With PS3_WINDOW_DPI=0 (the runners' setting) the unaware window is 1944x1139 real pixels on the 150 percent 1080p screen, taller than the screen, so the lead may prefer the default per-monitor DPI-aware window (1296x759, fits).
+Follow-up host check: the window creation fixture now asks Windows to maximize and restore the window and checks the fitted child after both transitions. The updated fixture compiles with clang-cl. The headless window-procedure and pixel tests exercise initial size, resize, maximize-size messages, minimize and nested DPI changes. Native D3D12 presentation into the fitted child still needs the game A/B.
 diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
 index b87469d..2adac33 100644
 --- a/libs/video/rsx_d3d12_backend.c
@@ -206,7 +207,7 @@ index b87469d..2adac33 100644
  }
  
 diff --git a/libs/video/tests/test_window_create.c b/libs/video/tests/test_window_create.c
-index b29e0b3..e386552 100644
+index b29e0b3..229d746 100644
 --- a/libs/video/tests/test_window_create.c
 +++ b/libs/video/tests/test_window_create.c
 @@ -12,6 +12,10 @@
@@ -273,7 +274,7 @@ index b29e0b3..e386552 100644
  
      HWND fg_before = GetForegroundWindow();
      HWND w = create_window(1280, 720, "test_window_create");
-@@ -86,6 +122,59 @@ int main(int argc, char** argv)
+@@ -86,6 +122,72 @@ int main(int argc, char** argv)
          same_fn same = u ? (same_fn)(void (*)(void))GetProcAddress(u, "AreDpiAwarenessContextsEqual") : NULL;
          if (gt && same) CHECK(same(gt(), (HANDLE)(intptr_t)-4));
      }
@@ -290,6 +291,19 @@ index b29e0b3..e386552 100644
 +        set_client(w, 1600, 900); expect_view(w, view, 1600, 900);                 /* bigger, same aspect: fills it */
 +        { RECT v = child_in_parent(w, view); CHECK(v.left == 0 && v.top == 0 && v.right == 1600 && v.bottom == 900); }
 +        set_client(w, 1280, 720); expect_view(w, view, 1280, 720);
++        /* Use the real maximize and restore path as well as the synthetic client sizes. */
++        {
++            RECT cr;
++            ShowWindow(w, SW_MAXIMIZE);
++            pump_for(50);
++            CHECK(IsZoomed(w));
++            CHECK(GetClientRect(w, &cr));
++            expect_view(w, view, (int)cr.right, (int)cr.bottom);
++            ShowWindow(w, SW_RESTORE);
++            pump_for(50);
++            CHECK(!IsZoomed(w) && !IsIconic(w));
++            expect_view(w, view, 1280, 720);
++        }
 +        {   /* minimised: the client area is 0x0; the child keeps a real rectangle and is not collapsed */
 +            RECT after;
 +            ShowWindow(w, SW_MINIMIZE);
