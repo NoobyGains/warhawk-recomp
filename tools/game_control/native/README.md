@@ -69,6 +69,30 @@ From this directory in PowerShell with the x64 Native Tools environment loaded a
 
 The test compiles both the production observer source and a synthetic in-process fixture with `/W4 /WX`. It checks opt-in, independent slot and viewport mapping, concurrent file reading, aim state, pilot state, damage, credited kills, and shutdown-stage filtering. It emits `synthetic.jsonl` in the chosen test directory for the independent Python parser. It writes no game data and launches no game.
 
+## Optional boarding observer
+
+Starting with a freshly verified split observer overlay from the recipe above, prepare a separate boarding overlay:
+
+```powershell
+$boarding = 'D:/local/warhawk-boarding-observer'
+python -B tools/game_control/native/stage_boarding.py --base $overlay --output $boarding
+python -B tools/game_control/native/stage_boarding.py --verify --output $boarding
+```
+
+The preparer checks the base overlay and the exact generated source hashes, copies the inputs, inserts the boarding hooks, and records the resulting source hashes. It never changes the source overlay. Use the build recipe above with `$boarding` substituted for `$overlay`; a pre-existing executable does not acquire these hooks. Set `PORT_BOARDING_OBSERVER=1` alongside the normal loopback observer settings and `PORT_SPLIT_OBSERVER_EVERY=1` for dense boarding samples. This stage does not include the separate wheel-contact overlay. These hooks require the pinned 01.50 lift and do not establish boarding behavior until tested in a game.
+
+The installer tests use synthetic generated text and do not launch the game:
+
+```powershell
+python -B -m unittest discover -s tools/game_control/native -p test_stage_boarding.py -v
+```
+
+From an x64 Native Tools prompt, the boarding observer itself can also be compiled and exercised against synthetic guest memory. Use a fresh output directory:
+
+```powershell
+tools/game_control/native/test-boarding-observer.cmd "$boarding/lifted" D:/local/warhawk-boarding-host-check
+```
+
 ## Optional native aircraft wheel contact
 
 Use `stage_wheel_contact.py` to add wheel telemetry to the exact-callsite coverage build. Its base is the hash-verified overlay produced by [the linked CTR coverage recipe](../indirect/README.md). The stages remain separate so prior executable and trace pins still work.
