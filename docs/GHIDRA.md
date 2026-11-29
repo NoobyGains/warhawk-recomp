@@ -29,6 +29,15 @@ For a gameplay example, query the vehicle-seat eligibility call. During the two-
 python -B -m tools.game_control knowledge neighbors unresolved-call:0x00143BF0:0x00143C48 --relation observed_implementation_return --direction out
 ```
 
+The aircraft update provides an example of one instruction dispatching to different handlers. On the 01.50 image, the active pilot state selects one of six concrete update methods. The native traces recorded returns from four at that instruction. Run 226 reached the inactive wheel-dynamics update. Run 227 reached hover and ground transition, forward flight, and boost. Query the instruction to see all four observed targets, or query the forward-flight handler to find the original observation.
+
+```powershell
+python -B -m tools.game_control knowledge neighbors unresolved-call:0x0016C868:0x0016C92C --relation observed_implementation_return --direction out
+python -B -m tools.game_control knowledge neighbors function:0x0017BB88 --relation observed_implementation_return --direction in
+```
+
+The state-transition review traced 16 of the 7,918 indirect sites that lacked a target in the baseline. It found returned implementations for 11 of those sites in runs 225–227. A separate observer in run 227 recorded a Triangle acknowledgement and a hover-to-flight transition for the same aircraft. The indirect trace rows provide build and call-site provenance. The actor and controller records provide the identity and frame interval. During landing, the transition guard uses horizontal speed and a down-cast from a vehicle anchor. Proof of settled contact comes from the wheel and hull measurements. These observations cover distinct stages of the behavior.
+
 On the prepared machine the annotated 01.50 project is at `work/re/ghidra-projects/20261129/warhawk0150.gpr`. Open the program `EBOOT-0150.elf` and use **Window → Bookmarks**. Its 884 project bookmarks comprise 218 behavior links, 399 script native registrations, 45 interpreter cases and 222 reviewed function roles. They span 785 bookmarked instruction addresses in 739 function entries. The presence of a registered command describes an available operation. The number of statically reachable uses describes the analyzed scripts.
 
 ## Recreate the bookmarks
