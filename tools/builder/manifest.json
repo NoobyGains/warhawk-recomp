@@ -1,0 +1,81 @@
+{
+  "pinned_commit": "d81c393ee72db80ef89aa4464b23c466edda44b0",
+  "toolkit_url": "https://github.com/sp00nznet/ps3recomp.git",
+  "candidates": {
+    "candidate4": {
+      "final_tree": "c654980b571be41aafabdc849e7ae4cd9e2ca80f",
+      "backend_sha256": "7abef7765d1a4e52c564d9a0b38ff3a3c60b8061b20c847b71fc2f6fd7449835",
+      "cellpad_sha256": "b2f9bf00a048222519e1b1ed90358e3f4093f847bb586647cd56c8decfb99614",
+      "toolkit_patches": [
+        {
+          "path": "patches/ps3recomp/0001-run131-replay-final_tree-40d8b6a9.patch",
+          "sha256": "33c9710c5fba3a1d32a457e3697d979f852294bf4237fc26d167e75b78537cba"
+        },
+        {
+          "path": "patches/ps3recomp/0002-renderer-series-12-tree-743bd9f3.patch",
+          "sha256": "cabf5070a5d0449133a9cfae791a276bff0c61dd917052ad3fa0307f11a50d93"
+        },
+        {
+          "path": "patches/ps3recomp/0003-renderer-0069-0070-0072v2-tree-cd86c4d3.patch",
+          "sha256": "1c936bd0aa01de412212f3cee6f4106cf8442a495e9c35e41def57bd2daf802c"
+        },
+        {
+          "path": "patches/ps3recomp/0004-pc-shell-0090-rebased.patch",
+          "sha256": "d8b201f448348f9cc51a0d3921a5778d8d0febbe3bb0db072480a0c617a2224c"
+        },
+        {
+          "path": "patches/ps3recomp/0005-9101-lifter-padded-jump-tables.patch",
+          "sha256": "9729f1ce3f111fe5c6b74252f842dd9fce9deaa34c499e9120e82eefbd2b4a63"
+        },
+        {
+          "path": "patches/ps3recomp/0006-pc-shell-0092-six-field-PAD_FILE.patch",
+          "sha256": "1ff010720562279a2062b991d01ff8d42f20e1d1c4af4650234c9223530a54ac"
+        },
+        {
+          "path": "patches/ps3recomp/0007-renderer-0071-async-shader-builds-c4059509.patch",
+          "sha256": "1d30fa06a252d2a78a4d990ce0b489ae4c7bce1b6a9504f5ba58f837e518d439"
+        },
+        {
+          "path": "patches/ps3recomp/0008-renderer-0076-d3d12-tex-slots-1024.patch",
+          "sha256": "30ad2c5329e4655ffb0ce839af6ad58acd09dac458fed677cf26b66f5d4504fe"
+        },
+        {
+          "path": "patches/ps3recomp/0009-renderer-9204-d3d12-cap-ops-pass.patch",
+          "sha256": "e98e4be3b4b6e13a90538bfcf55f98ef5572ae12ff51b6f065d80090b227f1d2"
+        },
+        {
+          "path": "patches/ps3recomp/0010-renderer-9205-d3d12-shader-dump.patch",
+          "sha256": "be2ebf2f0e269cf2db08f347e5e67007af187e4057f6f23744853d4e128fc674"
+        },
+        {
+          "path": "patches/ps3recomp/0011-renderer-0074-fp-register-files-and-unit-scan.patch",
+          "sha256": "1557ed95e754a84fedd91c03f6bcc9006f9eaaaff95b4899630883c4ddca1352"
+        },
+        {
+          "path": "patches/ps3recomp/0012-9206-port-peek-from-diagnostic-PORT_PEEK_FROM-flip-f.patch",
+          "sha256": "fe52e2ded47ba807f9b5d035154bd4f8fb039358e3735a849986f7cf332470c8"
+        },
+        {
+          "path": "patches/ps3recomp/0013-ppu-nan-0120-ppu-vscr-nj-default-sha-06d8c967.patch",
+          "sha256": "b7455c8d7a9ed5341734dafb7ed7d4ccb7cc06997cc3a44962820345eff971a3"
+        },
+        {
+          "path": "patches/ps3recomp/0014-renderer-0073-d3d12-fp-unit-state-sampled-only-sha-7.patch",
+          "sha256": "f4b2399e2a9639ce975335c7795ef40c69feb3ffffc483afec871e39de150a9a"
+        },
+        {
+          "path": "patches/ps3recomp/0015-harness-9301-peekp-and-print-cap-diagnostic-PORT_PEE.patch",
+          "sha256": "ff07bbdd9655ffd48dd64a488d443ea5560b60721a8acf5c28874d948f76608f"
+        }
+      ],
+      "project_patch": {
+        "path": "patches/project/0100-spu-avx2-helpers.project.patch",
+        "sha256": "16cbdb255357b81c7b64c8e08559beb5379ce598f579705989a87efe2f69c5d1"
+      },
+      "project_files": {
+        "CMakeLists.txt": "2ed4217888056d15ee1cf5452a223a917a624422a3b3c806b327f498ffcf78cc",
+        "main.cpp": "2bee69d7475eadd7e57ec83a147ea973cb30da9060daeb25f09434f246003dd1"
+      }
+    }
+  }
+}

@@ -53,7 +53,9 @@ def verify_elf(path: Path, manifest: dict) -> bytes:
 def verify_toolkit(tools: Path, manifest: dict) -> None:
     for name, expected in manifest["tool_sha256"].items():
         path = tools / name
-        if not path.is_file() or digest(path.read_bytes()) != expected:
+        # These five Python source pins were recorded on a CRLF checkout.
+        data = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        if digest(data) != expected:
             raise ValueError(f"toolkit file differs from the v2 lifter: {path}")
 
 

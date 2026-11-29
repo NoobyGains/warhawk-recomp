@@ -3,9 +3,9 @@
 .SYNOPSIS
 Regenerate and configure or build Warhawk from local, user-supplied inputs.
 .DESCRIPTION
-Creates a new output tree. Either supply an already patched toolkit checkout
-with its source manifest, or explicitly supply a local replay patch bundle and
-a pinned base checkout. No game data, generated code, or binaries enter Git.
+Creates a new output tree from the public candidate manifest by default.
+Use -BaseToolkitRoot to clone an existing local copy of the upstream toolkit.
+Existing patched toolkits and private replay bundles are also supported.
 .EXAMPLE
 pwsh -File tools/build_from_source.ps1 -ToolkitRoot D:/patched-ps3recomp `
   -SourceManifestPath D:/bundle/manifest.json -ElfPath D:/input/EBOOT-0150.elf `
@@ -28,6 +28,7 @@ param(
     [string]$CMakePath,
     [string]$NinjaPath,
     [switch]$ConfigureOnly,
+    [switch]$PrepareOnly,
     [switch]$StagePlay,
     [string]$DiscRoot,
     [string]$Hdd0Root,
@@ -95,8 +96,13 @@ function Run-Step([string]$name, [string]$command, [string[]]$arguments) {
 
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or
     -not [Environment]::Is64BitProcess) { throw 'Use 64-bit PowerShell 7 on Windows.' }
-if ([bool]$ToolkitRoot -eq [bool]$PatchBundleRoot) {
-    throw 'Supply exactly one of -ToolkitRoot or -PatchBundleRoot.'
+$publicBuild = -not $ToolkitRoot -and -not $PatchBundleRoot
+if ($ToolkitRoot -and $PatchBundleRoot) {
+    throw 'Supply at most one of -ToolkitRoot and -PatchBundleRoot.'
+}
+if ($publicBuild) {
+    if ($SourceManifestPath) { throw '-SourceManifestPath requires -ToolkitRoot.' }
+    if (-not $PSBoundParameters.ContainsKey('Candidate')) { $Candidate = 'candidate4' }
 }
 if ($ToolkitRoot -and (-not $SourceManifestPath -or $BaseToolkitRoot)) {
     throw 'An existing toolkit requires -SourceManifestPath and no -BaseToolkitRoot.'
@@ -105,6 +111,7 @@ if ($PatchBundleRoot -and (-not $BaseToolkitRoot -or $SourceManifestPath)) {
     throw 'A patch bundle requires -BaseToolkitRoot; its own manifest is used.'
 }
 if ($StagePlay -and $ConfigureOnly) { throw '-StagePlay requires a full build.' }
+if ($PrepareOnly -and ($StagePlay -or $ConfigureOnly)) { throw '-PrepareOnly must be used alone as the build mode.' }
 if ($StagePlay -and (-not $DiscRoot -or -not $Hdd0Root -or -not $FlashRoot)) {
     throw '-StagePlay requires -DiscRoot, -Hdd0Root and -FlashRoot.'
 }
@@ -126,7 +133,15 @@ if ($output -eq $repo -or $output.StartsWith($repoPrefix, [StringComparison]::Or
 if ($output -eq $elf -or $elf.StartsWith(($output.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar),
     [StringComparison]::OrdinalIgnoreCase)) { throw 'OutputRoot may not contain the ELF.' }
 
-if ($ToolkitRoot) {
+if ($publicBuild) {
+    $publicBuilder = Join-Path $PSScriptRoot 'builder/build.py'
+    $sourceManifest = Join-Path $PSScriptRoot 'builder/manifest.json'
+    $toolkit = Join-Path $output 'toolkit'
+    if ($BaseToolkitRoot) {
+        $baseToolkit = FullPath $BaseToolkitRoot
+        Require-Directory $baseToolkit 'local upstream toolkit checkout'
+    }
+} elseif ($ToolkitRoot) {
     $toolkit = FullPath $ToolkitRoot
     $sourceManifest = FullPath $SourceManifestPath
     Require-Directory $toolkit 'patched toolkit'
@@ -183,8 +198,8 @@ New-Item -ItemType Directory -Path $output -ErrorAction Stop | Out-Null
 $logs = Join-Path $output 'logs'
 New-Item -ItemType Directory -Path $logs -ErrorAction Stop | Out-Null
 $runManifest = Join-Path $output 'source-build-manifest.json'
-$host = Join-Path $output 'host'
-$hostManifest = "$host.manifest.json"
+$hostProject = Join-Path $output 'host'
+$hostManifest = "$hostProject.manifest.json"
 $ppuRoot = Join-Path $output 'ppu'
 $ppu = Join-Path $ppuRoot 'lifted'
 $spu = Join-Path $output 'spu'
@@ -205,7 +220,7 @@ $record = [ordered]@{
         patch_bundle = $(if ($PatchBundleRoot) { $bundle } else { $null })
     }
     outputs = [ordered]@{
-        host = $host
+        host = $hostProject
         host_manifest = $hostManifest
         ppu = $ppu
         spu = $spu
@@ -218,13 +233,28 @@ $record = [ordered]@{
 Write-RunManifest
 
 try {
-    if ($PatchBundleRoot) {
+    if ($publicBuild) {
+        $replayArgs = @('-B', $publicBuilder, '--candidate', $Candidate, 'toolkit', '--destination', $toolkit)
+        if ($BaseToolkitRoot) { $replayArgs += @('--source', $baseToolkit) }
+        Run-Step '01-replay-toolkit' $python $replayArgs
+    } elseif ($PatchBundleRoot) {
         Run-Step '01-replay-toolkit' $pwsh @('-NoProfile', '-File', (Join-Path $bundle 'replay.ps1'),
             '-Candidate', $Candidate, '-SourceRepo', $baseToolkit, '-Destination', $toolkit)
     }
     Run-Step '02-prepare-host' $python @('-B', (Join-Path $repo 'tools/prepare_host_project.py'),
-        '--template', (Join-Path $toolkit 'templates/project'), '--output', $host,
+        '--template', (Join-Path $toolkit 'templates/project'), '--output', $hostProject,
         '--manifest', $hostManifest)
+    if ($publicBuild) {
+        Run-Step '02-patch-host' $python @('-B', $publicBuilder, '--candidate', $Candidate,
+            'project', '--host', $hostProject, '--host-manifest', $hostManifest)
+    }
+    if ($PrepareOnly) {
+        $record.status = 'prepared'
+        $record.current_stage = $null
+        Write-RunManifest
+        Write-Output "Source build prepared: $output"
+        return
+    }
     Run-Step '03-regenerate-ppu' $python @('-B', (Join-Path $repo 'tools/regenerate_ppu.py'),
         '--elf', $elf, '--toolkit', $toolkit, '--expected-toolkit-commit',
         ([string]$source.pinned_commit), '--output-root', $ppuRoot, '--jobs', '4', '--chunks', '64')
@@ -232,7 +262,7 @@ try {
         '--elf', $elf, '--toolkit', $toolkit, '--out', $spu)
 
     $nativeArgs = @('-NoProfile', '-File', (Join-Path $repo 'tools/build_native.ps1'),
-        '-ToolkitRoot', $toolkit, '-ProjectRoot', $host, '-PpuRoot', $ppu,
+        '-ToolkitRoot', $toolkit, '-ProjectRoot', $hostProject, '-PpuRoot', $ppu,
         '-SpuRoot', $spu, '-FfmpegRoot', $ffmpeg, '-ManifestPath', $sourceManifest,
         '-Candidate', $Candidate, '-OutputRoot', $native)
     if ($ClangPath) { $nativeArgs += @('-ClangPath', (FullPath $ClangPath)) }

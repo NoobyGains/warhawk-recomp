@@ -50,6 +50,8 @@ def files_in(root: Path) -> dict[str, Path]:
 
 
 def transformed(relative: str, data: bytes) -> bytes:
+    # The accepted Windows host hashes pin CRLF for all ten text templates.
+    data = data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
     if relative == "CMakeLists.txt":
         before, after = b"project(MyGameRecomp", b"project(WarhawkRecomp"
         if data.count(before) != 1 or after in data:
@@ -58,8 +60,7 @@ def transformed(relative: str, data: bytes) -> bytes:
     if relative == "main.cpp":
         if data.count(MAIN_ANCHOR) != 1 or b"ps3_sampler_start" in data:
             raise ValueError("unexpected main.cpp guest entry anchor or profiler")
-        newline = b"\r\n" if b"\r\n" in data else b"\n"
-        block = PROFILER_BLOCK.replace(b"\n", newline)
+        block = PROFILER_BLOCK.replace(b"\n", b"\r\n")
         return data.replace(MAIN_ANCHOR, block + MAIN_ANCHOR, 1)
     return data
 
@@ -113,8 +114,8 @@ def prepare(template: Path, reference: Path | None, output: Path, manifest: Path
             raise ValueError("manifest must be a new file outside output and source trees")
     planned = validate_and_plan(template, reference)
     shutil.copytree(template, output)
-    for name in ("CMakeLists.txt", "main.cpp"):
-        (output / name).write_bytes(planned[name])
+    for name, data in planned.items():
+        (output / name).write_bytes(data)
     actual = files_in(output)
     if actual.keys() != planned.keys() or any(actual[name].read_bytes() != data for name, data in planned.items()):
         raise RuntimeError("output verification failed after copy")
