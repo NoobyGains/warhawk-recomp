@@ -238,6 +238,7 @@ class ApproachPreflight:
     direct_clear: bool | None
     waypoints: tuple[XYZ, ...] = ()
     blocked_leg: int | None = None
+    grid_clearance_cells: int | None = None
 
 
 def preflight_approach(world, start: XYZ, goal: XYZ, *, max_expand=8_000) -> ApproachPreflight:
@@ -269,7 +270,8 @@ def preflight_approach(world, start: XYZ, goal: XYZ, *, max_expand=8_000) -> App
         if state is not True:
             return ApproachPreflight(world.map_id, 'blocked_walk' if state is False else 'unavailable',
                                      direct, blocked_leg=index)
-    return ApproachPreflight(world.map_id, 'clear_walk', direct, tuple(points))
+    return ApproachPreflight(world.map_id, 'clear_walk', direct, tuple(points),
+                             grid_clearance_cells=route.clearance_cells)
 
 
 def propose_walk(world, actor: WalkingActor, waypoint: XYZ, *, tolerance_ft=3.5, facing_deg=None,
