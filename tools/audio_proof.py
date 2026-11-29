@@ -18,6 +18,9 @@ class AudioProofError(ValueError):
     """Invalid input or unavailable optional tooling."""
 
 
+REFERENCE_DEMUXERS = {".wav": "wav", ".flac": "flac", ".mp3": "mp3"}
+
+
 def _numpy():
     try:
         import numpy as np
@@ -56,12 +59,21 @@ def check_capture_format(path, sample_format, sample_rate, channels, max_seconds
     return seconds
 
 
-def _decode_with_ffmpeg(path, analysis_rate, ffmpeg, *, raw_rate=None, raw_channels=None):
+def _decode_with_ffmpeg(path, analysis_rate, ffmpeg, *, input_format=None,
+                        raw_rate=None, raw_channels=None):
+    if (input_format is None) == (raw_rate is None):
+        raise AudioProofError("specify exactly one approved reference demuxer or raw capture format")
+    if input_format is not None and input_format not in REFERENCE_DEMUXERS.values():
+        raise AudioProofError("unsupported reference demuxer")
+    if raw_rate is not None and raw_channels is None:
+        raise AudioProofError("raw capture channels are required")
     if not shutil.which(ffmpeg):
         raise AudioProofError(f"FFmpeg executable not found: {ffmpeg}")
-    command = [ffmpeg, "-nostdin", "-v", "error"]
+    command = [ffmpeg, "-nostdin", "-v", "error", "-protocol_whitelist", "file"]
     if raw_rate is not None:
         command += ["-f", "f32le", "-ar", str(raw_rate), "-ac", str(raw_channels)]
+    elif input_format is not None:
+        command += ["-f", input_format]
     command += ["-i", str(path.resolve()), "-map", "0:a:0", "-ac", "1", "-ar", str(analysis_rate),
                 "-f", "f32le", "-acodec", "pcm_f32le", "pipe:1"]
     try:
@@ -224,28 +236,36 @@ def main(argv=None):
     parser.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable or full path")
     args = parser.parse_args(argv)
     try:
-        if not args.reference.is_file():
+        reference_path = args.reference.resolve(strict=False)
+        capture_path = args.capture.resolve(strict=False)
+        if not reference_path.is_file():
             raise AudioProofError("reference file does not exist")
-        if args.reference.suffix.lower() in (".f32", ".raw", ".pcm"):
-            raise AudioProofError("raw reference needs a container or conversion to WAV with explicit metadata")
+        reference_format = REFERENCE_DEMUXERS.get(reference_path.suffix.lower())
+        if reference_format is None:
+            raise AudioProofError("reference must be a self-contained .wav, .flac or .mp3 file")
         if not 8000 <= args.analysis_rate <= 48000:
             raise AudioProofError("analysis rate must be between 8000 and 48000 Hz")
-        seconds = check_capture_format(args.capture, args.capture_format,
+        seconds = check_capture_format(capture_path, args.capture_format,
                                        args.capture_rate, args.capture_channels,
                                        args.max_capture_seconds)
-        reference = _decode_with_ffmpeg(args.reference, args.analysis_rate, args.ffmpeg)
-        capture = _decode_with_ffmpeg(args.capture, args.analysis_rate, args.ffmpeg,
+        reference_hash = _sha256(reference_path)
+        capture_hash = _sha256(capture_path)
+        reference = _decode_with_ffmpeg(reference_path, args.analysis_rate, args.ffmpeg,
+                                        input_format=reference_format)
+        capture = _decode_with_ffmpeg(capture_path, args.analysis_rate, args.ffmpeg,
                                      raw_rate=args.capture_rate, raw_channels=args.capture_channels)
+        if _sha256(reference_path) != reference_hash or _sha256(capture_path) != capture_hash:
+            raise AudioProofError("audio input changed during decoding")
         result = analyze(reference, capture, args.analysis_rate, args.window_start,
                          window_seconds=args.window_seconds,
                          min_correlation=args.min_correlation,
                          max_drift_ppm=args.max_drift_ppm,
                          max_residual_ms=args.max_residual_ms,
                          min_rms=args.min_rms)
-        result["reference_sha256"] = _sha256(args.reference)
-        result["capture_sha256"] = _sha256(args.capture)
+        result["reference_sha256"] = reference_hash
+        result["capture_sha256"] = capture_hash
         result["capture_raw_duration_s"] = seconds
-    except AudioProofError as exc:
+    except (AudioProofError, OSError) as exc:
         print(f"audio_proof: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2, sort_keys=True))

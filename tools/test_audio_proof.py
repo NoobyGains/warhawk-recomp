@@ -4,6 +4,7 @@ from contextlib import redirect_stderr
 import importlib.util
 import io
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -38,6 +39,62 @@ class FormatGateTests(unittest.TestCase):
                 ])
             self.assertEqual(status, 2)
             self.assertIn("f32le", error.getvalue())
+
+    def test_unreadable_input_after_decode_returns_invalid_receipt(self):
+        with tempfile.TemporaryDirectory() as temp:
+            reference = Path(temp) / "reference.wav"
+            capture = Path(temp) / "capture.f32"
+            reference.write_bytes(b"RIFF")
+            capture.write_bytes(b"\0" * 8)
+            error = io.StringIO()
+            digests = ["original reference", "original capture", FileNotFoundError("input removed")]
+            with (redirect_stderr(error),
+                  patch.object(audio_proof, "_decode_with_ffmpeg", return_value=[]),
+                  patch.object(audio_proof, "_sha256", side_effect=digests)):
+                status = audio_proof.main([
+                    "--reference", str(reference), "--capture", str(capture),
+                    "--capture-format", "f32le", "--capture-rate", "48000",
+                    "--capture-channels", "2", "--window-start", "0",
+                ])
+            self.assertEqual(status, 2)
+            self.assertIn("input removed", error.getvalue())
+
+    def test_reference_manifest_extension_rejected_before_decode(self):
+        with tempfile.TemporaryDirectory() as temp:
+            reference = Path(temp) / "reference.ffconcat"
+            reference.write_text("ffconcat version 1.0\nfile companion.wav\n")
+            (Path(temp) / "companion.wav").write_bytes(b"RIFF")
+            capture = Path(temp) / "capture.f32"
+            capture.write_bytes(b"\0" * 8)
+            error = io.StringIO()
+            with redirect_stderr(error):
+                status = audio_proof.main([
+                    "--reference", str(reference), "--capture", str(capture),
+                    "--capture-format", "f32le", "--capture-rate", "48000",
+                    "--capture-channels", "2", "--window-start", "0",
+                    "--window-start", "1", "--window-start", "2",
+                ])
+            self.assertEqual(status, 2)
+            self.assertIn("self-contained", error.getvalue())
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg is optional for default tests")
+    def test_manifest_disguised_as_wav_rejected_by_explicit_demuxer(self):
+        with tempfile.TemporaryDirectory() as temp:
+            reference = Path(temp) / "reference.wav"
+            reference.write_text("ffconcat version 1.0\nfile companion.wav\n")
+            (Path(temp) / "companion.wav").write_bytes(b"RIFF")
+            capture = Path(temp) / "capture.f32"
+            capture.write_bytes(b"\0" * 8)
+            error = io.StringIO()
+            with redirect_stderr(error):
+                status = audio_proof.main([
+                    "--reference", str(reference), "--capture", str(capture),
+                    "--capture-format", "f32le", "--capture-rate", "48000",
+                    "--capture-channels", "2", "--window-start", "0",
+                    "--window-start", "1", "--window-start", "2",
+                ])
+            self.assertEqual(status, 2)
+            self.assertIn("could not decode", error.getvalue())
 
 
 @unittest.skipUnless(importlib.util.find_spec("numpy"), "NumPy is optional for default tests")
