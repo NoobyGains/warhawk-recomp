@@ -1,5 +1,17 @@
 # Warhawk port handoff
 
+## 29 November morning
+
+**Priority:** continue whole-game Ghidra understanding. See the public [Ghidra guide](docs/GHIDRA.md). Local working evidence is under `work/team/resume-20261129/`; the annotated project is `work/re/ghidra-projects/20261129/warhawk0150.gpr`.
+
+**Coverage:** runs 225–227 observed returned targets at **2,309 of 7,918** originally unresolved call sites; 5,609 still lack an observed return. Static SPU DMA mappings are complete for **25 of 28** jobs; 219, 226 and 227 remain partial. The final ledger hashes 564 inputs with zero missing.
+
+**Recent runs:** run 229 stopped off-pad with 0/3 wheel contact and no trial commands. Its later atlas replay proposed a bounded descent at `tdm10@686`; it was not flown. Run 230 narrowed the player gap from about 527 ft to 184.793 ft, then reached the 270.024-second limit before entering the 150-ft shot band. It sent zero R1 and recorded no projectile, damage or credit events; queue enqueue is not instrumented. A sealed replay shows the approach was still progressing at cutoff. The separately tested opt-in budget extension was not used in run 230.
+
+**Validation and next tests:** the final public suite passed 253 tests with no skips. Live opposing-player targeting, firing, damage and credit remain unverified. Atlas descent, touchdown and takeoff also need live evidence.
+
+**Resume locally:** start with `work/team/resume-20261129/PASS2.md` and `GHIDRA-STATUS.md`; use `pass2-duel/REPORT.md` and `pass2-flight/ATLAS-TRIAL.md` for the open live-test paths. `SESSION.md` is earlier context. Check the current hold and run owner before any launch.
+
 ## Night of 28-29 November 2026, closed at about 00:50 (owner went to bed)
 
 **State:** the hold file `work/team/NO-GAME-RUNS.hold` is SET: remove it to allow runs. The heartbeat cron is stopped, and every lane was told to write its STATE-FOR-RESUME.md and stop. **Resume from:** `work/team/lead-20261128/integration/LEAD-INBOX.md`. The entry "THE RUN QUEUE" is the single ordered queue; later entries add items 5b, 11-13 and candidate-10. Read `work/team/lead-20261128/LOG.md` (every step, clock-stamped), `COMMON.md` (rules: quiet windows, [TIMED]/[UNTIMED] run labels, one build-token line per holder) and each lane's STATE-FOR-RESUME.md.

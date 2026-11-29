@@ -17,6 +17,8 @@
 
 ## Status
 
+The 01.50 Ghidra export contains 22,217 catalogued PowerPC entries with nonempty C output. Three native test runs observed an implementation return at 2,309 of 7,918 indirect call sites whose targets were unresolved in the static index. The local map atlas has collision and navigation data for seven of eight shipped maps. The next split-screen tests use ordinary controller input to check a pistol shot through score credit and a low hover through touchdown and takeoff. Prior runs verified walking and aiming inputs and live aircraft wheel counts. The duel and flight outcomes are still open. [Ghidra guide](docs/GHIDRA.md) · [Game-control guide and local prerequisites](docs/GAME-CONTROL.md)
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/progress-dark.svg">
   <img src="docs/readme/progress-light.svg" width="100%" alt="Overall progress: 49%">

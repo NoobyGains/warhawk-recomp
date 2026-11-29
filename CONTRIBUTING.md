@@ -12,7 +12,8 @@ These are not negotiable. One slip can take the whole repository down.
 2. **Bring your own game.** You build and test with your own legally owned copy (the EU disc BCES00008 with update 01.50).
 3. **No copied GPL code.** RPCS3 (GPL-2.0) and the WaREhawkPS3 fan server (GPL-3.0) may be read to understand behaviour. Write your own code from that understanding and say so in your pull request.
 4. **Evidence over claims.** A fix lands as a numbered patch with a test that fails without it, plus a run report (build hash, log lines, screenshots) or the honest label "not run".
-5. **Credit your sources,** including other ports, upstream pull requests and any AI tools you used.
+5. **Credit your sources in the pull request,** including other ports, upstream pull requests and any AI tools you used.
+6. **Use one author per commit.** Leave `Co-authored-by` trailers out of commit messages. Credit collaborators in the pull request description.
 
 ## Ways to help
 

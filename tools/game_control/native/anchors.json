@@ -1,0 +1,17 @@
+{
+  "candidate": "8b",
+  "toolkit_commit": "5f4491d66ebe69ec38bb3d4dd2b1771a6cd73817",
+  "toolkit_tree": "f175172dfe5c7a3ad73ac3714ea0634480c08314",
+  "files": {
+    "toolkit/libs/video/cellGcmSys.c": "56b80b6088936defd05463dcf70f1202eae7d747e987d4cd8ae3e1103da65542",
+    "project/main.cpp": "2bee69d7475eadd7e57ec83a147ea973cb30da9060daeb25f09434f246003dd1",
+    "lifted/ppu_recomp_008.cpp": "6a63d78d131093ecfeaa754336919e8841e464a2076a9f8c2b676dcbc0f5714c",
+    "lifted/ppu_recomp_011.cpp": "e3f80029646e3ad782ea8a1e9ef44585aea75563e973ac4a8e0f1226fa174bf6",
+    "lifted/ppu_recomp_027.cpp": "db8ced2062b275f54d642f0626e172682b1cccc7163ce69e1eae46c4435150e6"
+  },
+  "hooks": {
+    "pistol_shot": {"unit": "ppu_recomp_027.cpp", "function": "00303488", "return_pc": "00303924", "callee": "002AF4B8"},
+    "damage": {"unit": "ppu_recomp_011.cpp", "function": "001457E8", "return_pc": "001459F8", "callee": "0014C580"},
+    "kill_credit": {"unit": "ppu_recomp_008.cpp", "function": "000EE7D8", "block": "000EF0BC", "store_pc": "000EF0D4"}
+  }
+}
