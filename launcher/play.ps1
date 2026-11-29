@@ -99,7 +99,8 @@ $start.ArgumentList.Add($elf)
 $link = Join-Path $cwd ("netlink-" + [guid]::NewGuid().ToString('N') + ".up")
 # Isolate interactive play from the build shell's automation, capture and network switches.
 foreach ($key in @($start.Environment.Keys)) {
-    if ($key -match '^(PS3_|PAD_|RSX_|D3D12_|GCM_|SPU_|PORT_PEEK|PORT_POKE|PORT_FOV|PORT_FPS_)') {
+    if ($key -eq 'PS3RECOMP_GCM_FLIP_PACING' -or
+        $key -match '^(PS3_|PAD_|RSX_|D3D12_|GCM_|SPU_|PORT_PEEK|PORT_POKE|PORT_FOV|PORT_FPS_)') {
         [void]$start.Environment.Remove($key)
     }
 }
