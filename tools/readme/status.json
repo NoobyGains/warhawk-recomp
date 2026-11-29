@@ -214,7 +214,7 @@
     },
     {
       "date": "28 Nov 2026",
-      "text": "Game data decoding: about 82% of the game's data by size is decoded and checked. About 62% passes the strict test (every byte belongs to a named field, and each file rebuilds byte for byte from the decoded values): textures, level graphics, shaders, sound banks, map scripts, language tables and the small data formats. Another 20% is standard audio, video and images, whose containers rebuild exactly and whose streams decode without errors. The level files are 99.8% decoded and already rebuild byte for byte; under 0.5 MB is still being worked out. Only the decoders and format notes stay in the project; no game data is published."
+      "text": "Game data decoding: about 82% of the game's data by size is decoded and checked. About 62% passes the strict test (every byte belongs to a named field, and each file rebuilds byte for byte from the decoded values): textures, level graphics, shaders, sound banks, map scripts, language tables and the small data formats. Another 20% is standard audio, video and images, whose containers rebuild exactly and whose streams decode without errors. The level files are 99.9% decoded and already rebuild byte for byte; about 0.25 MB is still being worked out. Only the decoders and format notes stay in the project; no game data is published."
     },
     {
       "date": "28 Nov 2026",
@@ -253,7 +253,7 @@
       "strict_bytes": 856302593,
       "media_bytes": 277762152,
       "total_bytes": 1392021461,
-      "extra": "level files 99.8%",
+      "extra": "level files 99.9%",
       "goal": "every byte of every game file decoded and rebuilt byte for byte",
       "how": "Share of the game's 1.39 GB (unique content). Solid fill: formats that pass the strict test (every byte in a named field, each file rebuilt byte for byte from the decoded values). Lighter segment: standard audio, video and images, whose containers rebuild exactly and whose streams decode without errors; they are never merged into the strict figure. The level files are about 97% decoded but count only when they reach 100%."
     },
