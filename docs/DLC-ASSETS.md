@@ -34,3 +34,9 @@ python -B -m unittest tools.test_check_dlc_vram -v
 ## Separate DLC denominator
 
 The full DLC audit covers **478,980,913 unique bytes** across both original archives. **368,252,942 bytes** meet the typed JSON rebuild gate, or **76.88%**. The remaining **110,727,971 bytes** are the eight NGP members that have yet to meet the whole-file gate. The equality of some DLC and base assets accounts for 33,557,632 bytes of overlap by SHA-256. Base-install accounting is recorded separately.
+
+## NGP lighting and spherical harmonics
+
+The eight DLC NGP rebuilds recovered **15,380 previously unresolved bytes**. The lighting property stream provided 1,621 typed bytes and 79 alignment bytes. The 95 spherical-harmonic constant slots provided 13,680 typed bytes. All eight NGPs rebuilt byte for byte while preserving the remaining 230,373 unresolved bytes. The DLC and base whole-file strict totals are unchanged.
+
+The local reader accepts a lighting-record offset or a scene-object offset to inspect a bounded lighting stream or terminal spherical-harmonic slot. It passed six synthetic controls and was replayed on two actual lighting records and all 95 DLC slots. [Lighting and spherical-harmonic reader](../tools/read_ngp_lighting.py)
