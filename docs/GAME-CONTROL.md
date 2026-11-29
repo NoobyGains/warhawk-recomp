@@ -66,6 +66,15 @@ For direct pad work, `pad --manifest <managed-run.json> --slot 0 --button R1 --r
 
 ### Review an aircraft boarding attempt
 
+To plan an approach for one local player, use `aircraft-routes` with a saved native observer capture, the exact active infantry flip and slot, and a locally reviewed staging manifest. The manifest uses schema 1 with `map_id`, `layout_id`, and an `approaches` array of `{ "source": "authored placement ID", "feet": [x, y, z] }` entries. Use standing points next to the aircraft in world feet. Confirm the map and layout from this capture's setup when the observer omits those labels. The command loads local navigation and collision sidecars. [Planner and manifest reader](../tools/game_control/aircraft_routes.py)
+
+```powershell
+python -B -m tools.game_control aircraft-routes $observerJsonl --flip $spawnFlip --slot $slot --approaches $reviewedApproaches
+python -B -m tools.game_control aircraft-routes $observerJsonl --flip $spawnFlip --slot $slot --approaches $reviewedApproaches --allow-alternate 'data00:tdm1.tvm3@1960'
+```
+
+The default required aircraft is Island Battle `data00:tdm1.tvm3@2494`. In run 235 at flip 7716, slot 1 had `required.best` equal to null under the 320-ft walk limit. An explicitly reviewed `@1960` alternate appeared under `alternates.best` with `status` equal to `static_walk_ready` and `length_ft` about 91.27. The required outcome stayed null. Use `--required-source` for a separately reviewed trial with a different required placement. The output establishes a sampled static walking route to a staging point. The native vacant pilot seat, actual boarding, and any subsequent flight still need their own checks.
+
 Use the offline verifier with the original native game log, a schema-1 observer capture sampled every flip, and the run owner's attempt receipt. The log's per-flip `[boarding-flip]` markers must match the observer's flip and `monotonic_us` timestamps throughout the attempt. Supply the independently reviewed active-round boundaries. The start is inclusive. If supplied, the end is exclusive. [Verifier and receipt types](../tools/game_control/boarding.py)
 
 ```powershell
