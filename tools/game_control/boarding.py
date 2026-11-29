@@ -20,6 +20,7 @@ from .pad import INVALID, NEUTRAL, PRESS, PadCommand
 MAX_PRE_ADMISSION_FLIPS = 8
 MAX_ATTEMPT_FLIPS = 180
 BOARDING_FLIP = re.compile(rb"\[boarding-flip\] (\d+) at (\d+) us")
+BOARDING_BUTTONS = ("SQUARE", "CIRCLE")
 
 
 def _uint(value, maximum=None):
@@ -52,8 +53,11 @@ class PilotSeat:
 class BoardingAttempt:
     """Local runner receipt; offsets are bytes from PadReceipt and PadAck.
 
-    Record ``expected_target`` only if the intended seat was bound independently
-    before issuing the command. A selector-derived target is evaluated separately.
+    ``expected_target`` is a caller declaration. Keep separate pre-action
+    evidence when prior intent matters. A selector-derived target is evaluated
+    separately.
+    Declare ``expected_button`` from the control profile or planned test before
+    issuing the command. The verified admission says which control was pressed.
     """
 
     run: str | int
@@ -65,6 +69,7 @@ class BoardingAttempt:
     receipt_log_offset: int
     ack_log_offset: int
     command: str
+    expected_button: str
     expected_target: PilotSeat | None = None
     hold_until_flip: int | None = None
 
@@ -78,8 +83,9 @@ class BoardingAttempt:
                 and self.receipt_log_offset <= self.ack_log_offset):
             raise ValueError("invalid native pad receipt offsets")
         command = PadCommand.from_line(self.command)
-        if command.buttons != ("CIRCLE",) or command.sticks not in (None, NEUTRAL):
-            raise ValueError("boarding requires an ordinary CIRCLE-only command")
+        if (self.expected_button not in BOARDING_BUTTONS or command.buttons != (self.expected_button,)
+                or command.sticks not in (None, NEUTRAL)):
+            raise ValueError("expected only the independently declared SQUARE or CIRCLE command")
         if self.expected_target is not None and not isinstance(self.expected_target, PilotSeat):
             raise ValueError("expected_target must be a PilotSeat")
         if self.hold_until_flip is not None and (not _uint(self.hold_until_flip, self.through_flip)
@@ -89,9 +95,11 @@ class BoardingAttempt:
 
 @dataclass(frozen=True)
 class BoardingResult:
-    """`boarded` matches the declared intent; `native_boarded` matches native selection.
+    """`boarded` matches the caller-declared seat; `native_boarded` matches native selection.
 
     `occupied` means a known pilot remained in the seat throughout the window.
+    `stayed_on_foot` means the admitted action was followed by an unmounted
+    actor throughout the complete evidence interval.
     """
 
     outcome: str
@@ -102,6 +110,7 @@ class BoardingResult:
     entered_flip: int | None = None
     confirmed_until: int | None = None
     requested_hold_met: bool | None = None
+    admitted_button: str | None = None
 
 
 def _pilot_seat(value):
@@ -286,14 +295,16 @@ def verify_boarding(records, pad_log, attempt, bounds):
         return BoardingResult("unknown", "native actor pad port differs from receipt")
     admission = _admission_after_flip(pad_log, attempt, dict(enumerate(clocks, first)))
     if admission is None:
-        return BoardingResult("unknown", "native CIRCLE acknowledgement is missing or ambiguous")
+        return BoardingResult("unknown", "native acknowledgement of the declared button is missing or ambiguous")
     after, competing = admission
+    button = attempt.expected_button
     through = attempt.through_flip if competing is None else min(attempt.through_flip, competing)
 
     pre_count = after - first + 1
     before = actors[:pre_count]
     if not all(_on_foot(actor) for actor in before):
-        return BoardingResult("unknown", "pre-action actor is not verified on foot", admission_after_flip=after)
+        return BoardingResult("unknown", "pre-action actor is not verified on foot", admission_after_flip=after,
+                              admitted_button=button)
     planned = attempt.expected_target
     target = _vacant_target(before[0], first)
     if (target is not None and (planned is None or planned == target)
@@ -312,11 +323,16 @@ def verify_boarding(records, pad_log, attempt, bounds):
                 break
         if entered is not None and confirmed_until > entered:
             outcome = "native_boarded" if planned is None else "boarded"
-            source = "native-selected" if planned is None else "preplanned"
+            source = "native-selected" if planned is None else "caller-declared"
             hold = None if attempt.hold_until_flip is None else entered <= attempt.hold_until_flip <= confirmed_until
             return BoardingResult(outcome, f"the actor entered the {source} vacant pilot seat", target, after,
-                                  entered + 1, entered, confirmed_until, hold)
-        return BoardingResult("unknown", "no continuous exact pilot-seat transition", target, after)
+                                  entered + 1, entered, confirmed_until, hold, button)
+        if through == attempt.through_flip and through >= after + 2 and all(_on_foot(actor) for actor in actors):
+            return BoardingResult("stayed_on_foot", "the actor stayed on foot throughout the observed interval",
+                                  target, after, through, confirmed_until=through, admitted_button=button,
+                                  requested_hold_met=None if attempt.hold_until_flip is None else False)
+        return BoardingResult("unknown", "no continuous exact pilot-seat transition", target, after,
+                              admitted_button=button)
 
     if planned is not None and through == attempt.through_flip and all(_on_foot(actor) for actor in actors):
         occupant = _occupant(frames[0], planned, attempt.slot)
@@ -325,8 +341,10 @@ def verify_boarding(records, pad_log, attempt, bounds):
                 and all(_occupant(frame, planned, attempt.slot) == occupant for frame in frames[1:])):
             return BoardingResult("occupied", "the same pilot kept the intended seat while the actor stayed on foot",
                                   planned, after, attempt.through_flip, confirmed_until=attempt.through_flip,
-                                  requested_hold_met=None if attempt.hold_until_flip is None else False)
-    return BoardingResult("unknown", "pre-action vacant pilot seat is unproved", planned, after)
+                                  requested_hold_met=None if attempt.hold_until_flip is None else False,
+                                  admitted_button=button)
+    return BoardingResult("unknown", "pre-action vacant pilot seat is unproved", planned, after,
+                          admitted_button=button)
 
 
 def main(argv=None):
@@ -336,9 +354,13 @@ def main(argv=None):
     parser.add_argument("receipt", type=Path, help="JSON object matching BoardingAttempt")
     parser.add_argument("--round-start-flip", type=int, required=True)
     parser.add_argument("--round-end-flip", type=int)
+    parser.add_argument("--expected-button", choices=BOARDING_BUTTONS,
+                        help="independently declared action button for an archived receipt")
     args = parser.parse_args(argv)
     try:
         receipt = json.loads(args.receipt.read_text(encoding="utf-8"))
+        if args.expected_button is not None and receipt.setdefault("expected_button", args.expected_button) != args.expected_button:
+            raise ValueError("expected button disagrees with the receipt")
         if receipt.get("expected_target") is not None:
             receipt["expected_target"] = PilotSeat(**receipt["expected_target"])
         attempt = BoardingAttempt(**receipt)
@@ -348,7 +370,7 @@ def main(argv=None):
     except (AttributeError, OSError, TypeError, ValueError) as error:
         parser.error(str(error))
     print(json.dumps(asdict(result), sort_keys=True))
-    return 2 if result.outcome == "unknown" or result.requested_hold_met is False else 0
+    return 2 if result.outcome in ("unknown", "stayed_on_foot") or result.requested_hold_met is False else 0
 
 
 if __name__ == "__main__":

@@ -59,7 +59,7 @@ def pad_log(*, after=103, ack=ACK, other=None, gap_at=None):
             log.write(other[1])
     log.seek(0)
     return log, BoardingAttempt(BOUNDS.run, BOUNDS.round_id, 0, 0, 101, 108,
-                                receipt_offset, offset, "0x2000 4 128 128 128 128", TARGET)
+                                receipt_offset, offset, "0x2000 4 128 128 128 128", "CIRCLE", TARGET)
 
 
 class BoardingTests(unittest.TestCase):
@@ -76,6 +76,27 @@ class BoardingTests(unittest.TestCase):
     def test_native_selection_reports_a_distinct_outcome_from_independent_intent(self):
         self.assertEqual(self.evaluate(planned=None).outcome, "native_boarded")
         self.assertEqual(self.evaluate(planned=WRONG_TARGET).outcome, "unknown")
+
+    def test_declared_square_has_its_own_native_mask(self):
+        log, circle = pad_log()
+        with self.assertRaisesRegex(ValueError, "independently declared"):
+            replace(circle, expected_button="SQUARE")
+        square = replace(circle, command="0x8000 4 128 128 128 128", expected_button="SQUARE")
+        self.assertEqual(verify_boarding(trace(), log, square, BOUNDS).outcome, "unknown")
+        log, _ = pad_log(ack=ACK.replace(b"0x2000", b"0x8000"))
+        result = verify_boarding(trace(), log, square, BOUNDS)
+        self.assertEqual((result.outcome, result.admitted_button), ("boarded", "SQUARE"))
+
+    def test_admitted_button_followed_by_unbroken_on_foot_is_an_observed_result(self):
+        rows = trace()
+        for frame in rows[4:]:
+            frame["players"][0].update(mounted=False, vehicle=None)
+        result = self.evaluate(rows)
+        self.assertEqual((result.outcome, result.admitted_button, result.confirmed_until, result.entered_flip),
+                         ("stayed_on_foot", "CIRCLE", 108, None))
+        self.assertEqual(self.evaluate(rows[:-1]).outcome, "unknown")
+        rows[7]["players"][0]["mounted"] = None
+        self.assertEqual(self.evaluate(rows).outcome, "unknown")
 
     def test_wrong_generation_different_pointer_and_passenger_do_not_count(self):
         for wrong in (WRONG_TARGET, replace(TARGET, vehicle_id=0x48030000),
@@ -227,6 +248,15 @@ class BoardingTests(unittest.TestCase):
                        str(receipt), "--round-start-flip", "99", "--round-end-flip", "140"]
             output = subprocess.run(command, check=True, capture_output=True, text=True)
             self.assertEqual(json.loads(output.stdout)["outcome"], "boarded")
+            wrong_button = subprocess.run(command + ["--expected-button", "SQUARE"], capture_output=True, text=True)
+            self.assertEqual(wrong_button.returncode, 2)
+            self.assertIn("disagrees with the receipt", wrong_button.stderr)
+            archived = asdict(attempt)
+            del archived["expected_button"]
+            receipt.write_text(json.dumps(archived), encoding="utf-8")
+            command += ["--expected-button", "CIRCLE"]
+            output = subprocess.run(command, check=True, capture_output=True, text=True)
+            self.assertEqual(json.loads(output.stdout)["admitted_button"], "CIRCLE")
             native.write_bytes(log.getvalue().replace(b"0x2000", b"0x1000"))
             output = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual((output.returncode, json.loads(output.stdout)["outcome"]), (2, "unknown"))
