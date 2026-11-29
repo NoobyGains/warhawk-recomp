@@ -210,6 +210,10 @@
   "changes": [
     {
       "date": "29 Nov 2026",
+      "text": "Five level-format packages now rebuild with zero unknown bytes, including the Destroyed Capitol and Archipelago map packages. They add 85,893,836 strict bytes, bringing the unique shipped-asset score to 67.6750%. Across the 29 unique NGP packages, the second pass reduced unresolved bytes from 179,256 to 11,170. [Results and local reader commands](docs/SIDE-TRACKS.md)"
+    },
+    {
+      "date": "29 Nov 2026",
       "text": "Side-track checks advanced. A scripted player walked around a parapet, the native menu followed both tested frame caps, and the Training field-of-view override matched the expected world projection. A new scan resolved 74,060 previously unknown bytes across 29 unique NGP packages. [Results and tracking](docs/SIDE-TRACKS.md)"
     },
     {
@@ -254,12 +258,12 @@
       "key": "data",
       "name": "Game data decoded",
       "kind": "bytes",
-      "strict_bytes": 856152173,
+      "strict_bytes": 942046009,
       "media_bytes": 277762152,
       "total_bytes": 1392015317,
-      "extra": "NGP 99.93% with padding",
+      "extra": "NGP 99.996% with padding",
       "goal": "every byte of every game file decoded and rebuilt byte for byte",
-      "how": "Share of unique shipped assets by size. The solid segment counts whole files that rebuild exactly from typed fields and validated structural padding with zero unknown bytes. The lighter segment shows separately checked standard audio, video and images. In the unique NGP subset, typed fields cover 97.99% and typed fields plus validated padding cover 99.93%. Unresolved bytes fell from 253,316 to 179,256 across 29 unique NGP packages."
+      "how": "Share of unique shipped assets by size. The solid segment counts 942,046,009 of 1,392,015,317 bytes in whole files that rebuild exactly from typed fields and validated structural padding with zero unknown bytes. The lighter segment shows separately checked standard audio, video and images. Across 29 unique NGP packages, typed fields cover 98.0438% and typed fields plus validated padding cover 99.9957%. The latest scan reduced unknown bytes from 179,256 to 11,170 and added five strict files."
     },
     {
       "key": "nav",

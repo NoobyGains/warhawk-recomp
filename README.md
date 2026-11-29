@@ -37,11 +37,11 @@ Each side track has its own goal and checklist, outside the offline playability 
 <summary>Side-track checklists</summary>
 
 <!-- TRACKS:START -->
-#### Game data decoded — 62%
+#### Game data decoded — 68%
 
 _Goal: every byte of every game file decoded and rebuilt byte for byte_
 
-- Share of unique shipped assets by size. The solid segment counts whole files that rebuild exactly from typed fields and validated structural padding with zero unknown bytes. The lighter segment shows separately checked standard audio, video and images. In the unique NGP subset, typed fields cover 97.99% and typed fields plus validated padding cover 99.93%. Unresolved bytes fell from 253,316 to 179,256 across 29 unique NGP packages.
+- Share of unique shipped assets by size. The solid segment counts 942,046,009 of 1,392,015,317 bytes in whole files that rebuild exactly from typed fields and validated structural padding with zero unknown bytes. The lighter segment shows separately checked standard audio, video and images. Across 29 unique NGP packages, typed fields cover 98.0438% and typed fields plus validated padding cover 99.9957%. The latest scan reduced unknown bytes from 179,256 to 11,170 and added five strict files.
 
 #### Collision and navigation — 80%
 
@@ -90,6 +90,7 @@ _Goal: mouse look, key bindings, field of view, ultrawide and upscaling working 
 <!-- CHANGES:START -->
 _Last updated 29 Nov 2026._
 
+- **29 Nov 2026** · Five level-format packages now rebuild with zero unknown bytes, including the Destroyed Capitol and Archipelago map packages. They add 85,893,836 strict bytes, bringing the unique shipped-asset score to 67.6750%. Across the 29 unique NGP packages, the second pass reduced unresolved bytes from 179,256 to 11,170. [Results and local reader commands](docs/SIDE-TRACKS.md)
 - **29 Nov 2026** · Side-track checks advanced. A scripted player walked around a parapet, the native menu followed both tested frame caps, and the Training field-of-view override matched the expected world projection. A new scan resolved 74,060 previously unknown bytes across 29 unique NGP packages. [Results and tracking](docs/SIDE-TRACKS.md)
 - **29 Nov 2026** · Soft clouds replaced the flat cloud slabs in two tests on the blue base's helipad. The change corrected how tiles were copied into the cloud image. Run 221 still shows hard-edged dark shapes in both split-screen flight views. Sky tint and bright ground markings are also open.
 - **28 Nov 2026** · Initial asset census found about 62% by size in strictly decoded files and another 20% in separately verified standard media. The NGP level packages rebuilt byte for byte with about 0.25 MB of preserved unknowns. The current census uses unique shipped assets and reports these categories separately in the side-track notes.
@@ -189,7 +190,7 @@ The PS3 runs Warhawk's main code on a PowerPC core, its heavy jobs on SPU co-pro
 3. **Build.** clang-cl compiles everything into one Windows executable, together with numbered patches to the toolkit for firmware services, the Direct3D 12 renderer and controllers.
 4. **Play.** The executable runs the game's own logic natively. System calls go to native Windows code, and RSX graphics commands are translated to Direct3D 12.
 
-The whole game program has also been decompiled with Ghidra and read: 22,217 functions described and 591 virtual tables named. Most faults are found by reading what the game expects, then comparing with the real game running in RPCS3.
+The Ghidra inventory also catalogs 591 virtual tables for the main 01.50 PowerPC executable. The project compares reconstructed C with native and RPCS3 observations to investigate specific behavior. [Ghidra guide](docs/GHIDRA.md)
 
 ## Bring your own game
 
