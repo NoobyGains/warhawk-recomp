@@ -5,6 +5,17 @@ from pathlib import Path
 import re
 
 
+def editor_state(footer, rotation_title="", rotation_actions=""):
+    """Recognize the closed tab or either of the observed editor views."""
+    if footer.casefold() == "set game options":
+        return False, None
+    if footer.casefold() == "menu":
+        return True, None
+    if rotation_title.casefold() == "games in rotation" and rotation_actions.casefold() == "move up or down":
+        return True, "rotation"
+    return None, None
+
+
 def inspect(image_path, reader):
     from PIL import Image, ImageStat
 
@@ -31,8 +42,15 @@ def inspect(image_path, reader):
     if (recognize((341, 230, 491, 258)).casefold() == "game options"
             and recognize((187, 408, 345, 442)).casefold().rstrip(":") == "time limit"):
         result["tab"] = "Game Options"
-        result["editing"] = recognize((620, 694, 705, 727)).casefold() == "menu"
-        if result["editing"]:
+        footer = recognize((480, 695, 717, 726))
+        editing, row = editor_state(footer)
+        if editing is None:
+            editing, row = editor_state(footer, recognize((778, 228, 1001, 260)),
+                                        recognize((620, 695, 849, 729)))
+        result["editing"] = editing
+        if row is not None:
+            result["row"] = row
+        elif editing is True:
             result["selected_info"] = recognize((650, 257, 802, 292))
             rows = ("rotation", "map", "mode", "layout", "score", "time", "rounds")
             shades = [sum(ImageStat.Stat(image.crop((340, y - 5, 360, y + 4))).mean) / 3
