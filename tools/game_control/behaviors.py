@@ -85,7 +85,7 @@ BEHAVIORS = (
          (0x00075B58, "Choose viewport layout from the assigned players."),
          (0x001B85E0, "Resolve the roster slot for a local viewport."),
          (0x001C8F58, "Render scoreboards for the occupied local viewports."),
-         limits="The shared four-slot code does not prove that pads three and four independently control live actors."),
+         limits="Run 236 showed independent scripted camera response in three and four views. Physical pads and a full four-player round remain untested."),
     _map("local.round_time local.round_score local.sustained_match", (DIVE + "modes-rules.md", LANE + "SESSION.md"),
          (0x001BEB80, "Update round clock and evaluate host end condition."),
          (0x001BE888, "Find the leading score under the active mode's rules."),

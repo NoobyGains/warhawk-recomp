@@ -139,8 +139,8 @@
         {
           "label": "Three and four player split-screen",
           "weight": 10,
-          "state": "todo",
-          "evidence": "not tried"
+          "state": "done",
+          "evidence": "run 236: three then four local views, each responding independently to scripted camera input; a full four-player round and physical pads remain untested"
         },
         {
           "label": "Settings and stats save and reload",
@@ -208,6 +208,10 @@
     }
   ],
   "changes": [
+    {
+      "date": "29 Nov 2026",
+      "text": "Run 236 joined three and then four local players and checked independent scripted camera input in every occupied view. The round was closed before results; physical controllers remain untested. [Evidence](docs/LOCAL-SPLIT-SCREEN.md)"
+    },
     {
       "date": "29 Nov 2026",
       "text": "A scripted player walked 22.12 feet from an on-foot spawn to a planned Nemesis and entered its pilot seat with Square in run 231. This completes the navigation checklist's boarding step for the tested Island Outpost route. [Run evidence and verifier](docs/GAME-CONTROL.md#review-an-aircraft-boarding-attempt)"
