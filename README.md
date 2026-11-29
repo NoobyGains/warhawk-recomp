@@ -22,6 +22,67 @@
   <img src="docs/readme/progress-light.svg" width="100%" alt="Overall progress: 49%">
 </picture>
 
+### Side tracks
+
+Work the main bar does not score: it measures only the road to a playable game. Each track has its own goal and checklist. A dashed segment is a step that is built and tested on the PC but not yet run in the game; it scores nothing until a run proves it.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/tracks-dark.svg">
+  <img src="docs/readme/tracks-light.svg" width="100%" alt="Side tracks: game data decoded, collision and navigation, frame rate above 30, PC features.">
+</picture>
+
+<details>
+<summary>Side-track checklists</summary>
+
+<!-- TRACKS:START -->
+#### Game data decoded — 62%
+
+_Goal: every byte of every game file decoded and rebuilt byte for byte_
+
+- Share of the game's 1.39 GB (unique content). Solid fill: formats that pass the strict test (every byte in a named field, each file rebuilt byte for byte from the decoded values). Lighter segment: standard audio, video and images, whose containers rebuild exactly and whose streams decode without errors; they are never merged into the strict figure. The level files are about 97% decoded but count only when they reach 100%.
+
+#### Collision and navigation — 60%
+
+_Goal: the scripted player finds its way around every map, up ladders and to the aircraft_
+
+| | Step | Evidence |
+|:-:|---|---|
+| ✅ | Level collision decoded from the game files | all five multiplayer maps; triangles, bounds and the grid self-check clean |
+| ✅ | Checked against the game's own collision query | run 209: 907 of 912 free distances within half a unit |
+| ✅ | Ladders and drops in the walkable grid | ladders read from the game's ladder volumes (40 of 40 on Island Outpost); fall limits from the landing code |
+| ⬜ | The scripted player routes around walls in a run | next hunt, with a line-of-sight check |
+| ⬜ | The scripted player walks to an aircraft and boards it | route planned for every aircraft pad; not run yet |
+
+#### Frame rate above 30 — 33%
+
+_Goal: 60 fps in the Training level and in split-screen_
+
+| | Step | Evidence |
+|:-:|---|---|
+| ✅ | The 30 fps limit located | the game's own frame limiter; lifting it worked in runs 206 and 207 |
+| ✅ | The cost of an uncapped frame measured | runs 210 and 211: Training about 36 fps, split by thread |
+| 🔧 | A frame-rate limit option | in test build 8b, switched off; not run with it on yet |
+| 🔧 | Speed patches for SPU and PPU float code | measurement build ready; correctness run in progress |
+| ⬜ | 60 fps in the Training level | 36 fps today |
+| ⬜ | 60 fps in split-screen | about 30 fps today |
+
+#### PC features — 0%
+
+_Goal: mouse look, key bindings, field of view, ultrawide and upscaling working in the game_
+
+| | Step | Evidence |
+|:-:|---|---|
+| 🔧 | Raw mouse look and key bindings | in test build 8b, switched off; a hand test at the keyboard is next |
+| 🔧 | Field-of-view setting | in test build 8b, switched off; an on/off test run is queued |
+| ⬜ | Ultrawide (Hor+) | plan written; the game-side half is prepared |
+| ⬜ | Upscaling | plan written |
+| ⬜ | Settings in the launcher | opt-in start file prepared |
+
+✅ proven · ◐ half · 🔧 built and tested on the PC, not yet run in the game (scores 0) · ⬜ not yet
+<!-- TRACKS:END -->
+
+</details>
+
 ### What changed
 
 <!-- CHANGES:START -->
@@ -113,6 +174,8 @@ One scale, fixed before the numbers, so it cannot drift to flatter the project.
 - **Stages are weighted by the work they take:** groundwork 10%, boots to title 10%, menus with sound 10%, one split-screen match 35%, all maps and modes 35%.
 - **Inside a stage, only proven checks count.** A check is proven when a test run on the RTX 5090 test PC shows it and the evidence (log lines and screenshots) has been checked by someone other than the agent that ran it. Something seen only outside the full setting, such as flying a Warhawk in a solo test rather than in a split-screen match, counts half.
 - **Every number on this page comes from one file,** [`tools/readme/status.json`](tools/readme/status.json). [`make_readme_art.py`](tools/readme/make_readme_art.py) draws the graphics and fills the checklists from it.
+
+- **Side tracks sit outside the main bar.** Game data, collision and navigation, frame rate and PC features each have a stated goal and their own checklist, scored the same way. A step that is built and tested on the PC but has never run in the game is shown as dashed and scores 0. The data track counts the strict share only; standard audio, video and images are shown as a lighter segment beside it and never merged in.
 
 ## How it works
 

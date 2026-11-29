@@ -244,5 +244,119 @@
       "date": "28 Nov 2026",
       "text": "A player position that works in every game mode: the camera's eye position, checked against the known position while walking. The scripted kill hunt now steers by it."
     }
+  ],
+  "tracks": [
+    {
+      "key": "data",
+      "name": "Game data decoded",
+      "kind": "bytes",
+      "strict_bytes": 856302593,
+      "media_bytes": 277762152,
+      "total_bytes": 1392021461,
+      "extra": "level files 97%",
+      "goal": "every byte of every game file decoded and rebuilt byte for byte",
+      "how": "Share of the game's 1.39 GB (unique content). Solid fill: formats that pass the strict test (every byte in a named field, each file rebuilt byte for byte from the decoded values). Lighter segment: standard audio, video and images, whose containers rebuild exactly and whose streams decode without errors; they are never merged into the strict figure. The level files are about 97% decoded but count only when they reach 100%."
+    },
+    {
+      "key": "nav",
+      "name": "Collision and navigation",
+      "goal": "the scripted player finds its way around every map, up ladders and to the aircraft",
+      "checklist": [
+        {
+          "label": "Level collision decoded from the game files",
+          "state": "done",
+          "evidence": "all five multiplayer maps; triangles, bounds and the grid self-check clean"
+        },
+        {
+          "label": "Checked against the game's own collision query",
+          "state": "done",
+          "evidence": "run 209: 907 of 912 free distances within half a unit"
+        },
+        {
+          "label": "Ladders and drops in the walkable grid",
+          "state": "done",
+          "evidence": "ladders read from the game's ladder volumes (40 of 40 on Island Outpost); fall limits from the landing code"
+        },
+        {
+          "label": "The scripted player routes around walls in a run",
+          "state": "todo",
+          "evidence": "next hunt, with a line-of-sight check"
+        },
+        {
+          "label": "The scripted player walks to an aircraft and boards it",
+          "state": "todo",
+          "evidence": "route planned for every aircraft pad; not run yet"
+        }
+      ]
+    },
+    {
+      "key": "fps",
+      "name": "Frame rate above 30",
+      "goal": "60 fps in the Training level and in split-screen",
+      "checklist": [
+        {
+          "label": "The 30 fps limit located",
+          "state": "done",
+          "evidence": "the game's own frame limiter; lifting it worked in runs 206 and 207"
+        },
+        {
+          "label": "The cost of an uncapped frame measured",
+          "state": "done",
+          "evidence": "runs 210 and 211: Training about 36 fps, split by thread"
+        },
+        {
+          "label": "A frame-rate limit option",
+          "state": "built",
+          "evidence": "in test build 8b, switched off; not run with it on yet"
+        },
+        {
+          "label": "Speed patches for SPU and PPU float code",
+          "state": "built",
+          "evidence": "measurement build ready; correctness run in progress"
+        },
+        {
+          "label": "60 fps in the Training level",
+          "state": "todo",
+          "evidence": "36 fps today"
+        },
+        {
+          "label": "60 fps in split-screen",
+          "state": "todo",
+          "evidence": "about 30 fps today"
+        }
+      ]
+    },
+    {
+      "key": "pc",
+      "name": "PC features",
+      "goal": "mouse look, key bindings, field of view, ultrawide and upscaling working in the game",
+      "checklist": [
+        {
+          "label": "Raw mouse look and key bindings",
+          "state": "built",
+          "evidence": "in test build 8b, switched off; a hand test at the keyboard is next"
+        },
+        {
+          "label": "Field-of-view setting",
+          "state": "built",
+          "evidence": "in test build 8b, switched off; an on/off test run is queued"
+        },
+        {
+          "label": "Ultrawide (Hor+)",
+          "state": "todo",
+          "evidence": "plan written; the game-side half is prepared"
+        },
+        {
+          "label": "Upscaling",
+          "state": "todo",
+          "evidence": "plan written"
+        },
+        {
+          "label": "Settings in the launcher",
+          "state": "todo",
+          "evidence": "opt-in start file prepared"
+        }
+      ]
+    }
   ]
 }

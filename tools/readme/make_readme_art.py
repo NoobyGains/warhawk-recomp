@@ -35,7 +35,8 @@ THEMES = {
     "dark": dict(card="#140f24", border="#2b2244", eyebrow="#a99fca", text="#f4f0ff", sub="#b0a6d0",
                  tile="#1f1835", track="#2a2142", todo="#4d4370", check="#ffffff"),
 }
-STATE_SCORE = {"done": 1.0, "half": 0.5, "todo": 0.0}
+# "built" = built and host-tested on the PC but never run in the game: shown, but it scores nothing until a run proves it
+STATE_SCORE = {"done": 1.0, "half": 0.5, "built": 0.0, "todo": 0.0}
 
 
 def esc(text):
@@ -241,7 +242,7 @@ def progress_card(data, frac, overall, theme):
     fill_w = BW * overall / 100
     defs = [bar_gradient("pbar", X0, X1), bar_gradient("pnum", 40, 300), shimmer_def("pshim")]
     b = [f'<rect x="1" y="1" width="{W - 2}" height="{H - 2}" rx="24" fill="{t["card"]}" stroke="{t["border"]}" stroke-width="2"/>',
-         text(40, 54, "OVERALL PROGRESS · TO EVERY MAP AND MODE", 16, t["eyebrow"], 700, spacing=2),
+         text(40, 54, "ROAD TO A PLAYABLE GAME · EVERY MAP AND MODE", 16, t["eyebrow"], 700, spacing=2),
          text(36, 166, pct(overall / 100), 96, "url(#pnum)", 800),
          text(42, 210, f'Updated {data["updated"]}', 16, t["sub"], 500)]
     stats = data["stats"][:4]
@@ -357,9 +358,96 @@ def rungs(data, frac, theme):
     return svg(W, H, "".join(b), "Progress by stage", "".join(defs))
 
 
+# ----------------------------------------------------------------------------- side tracks (outside the main bar)
+
+def track_fraction(track):
+    """Share shown for a side track: proven work only ("built" scores 0)."""
+    if track.get("kind") == "bytes":
+        return track["strict_bytes"] / track["total_bytes"]
+    total = sum(i.get("weight", 1) for i in track["checklist"])
+    return sum(i.get("weight", 1) * item_score(i) for i in track["checklist"]) / total
+
+
+def track_detail(track):
+    if track.get("kind") == "bytes":
+        media = track["media_bytes"] / track["total_bytes"]
+        return f'{pct(track_fraction(track))} strict, +{pct(media)} standard media · {track["extra"]}'
+    items = track["checklist"]
+    proven = sum(item_score(i) for i in items)
+    built = sum(1 for i in items if i["state"] == "built")
+    s = f"{proven:g} of {len(items)} steps proven"
+    return s + (f" · {built} built, not yet run" if built else "")
+
+
+def tracks_card(data, theme):
+    t = THEMES[theme]
+    rows = data["tracks"]
+    W, H = 1200, 84 + len(rows) * 58
+    bx0, bx1 = 560, 1060
+    defs = [bar_gradient("tbar", bx0, bx1)]
+    b = [f'<rect x="1" y="1" width="{W - 2}" height="{H - 2}" rx="24" fill="{t["card"]}" stroke="{t["border"]}" stroke-width="2"/>',
+         text(40, 54, "SIDE TRACKS · NOT IN THE MAIN BAR", 16, t["eyebrow"], 700, spacing=2)]
+    y = 100
+    for tr in rows:
+        f = track_fraction(tr)
+        b.append(text(40, y, tr["name"], 19, t["text"], 700))
+        detail = track_detail(tr)
+        if len(detail) > 58:
+            print(f"  warning: track note too long for the panel ({len(detail)} > 58 chars): {detail}")
+        b.append(text(40, y + 23, detail, 15, t["sub"], 400))
+        b.append(f'<rect x="{bx0}" y="{y - 9}" width="{bx1 - bx0}" height="16" rx="8" fill="{t["track"]}"/>')
+        if tr.get("kind") == "bytes":
+            sw = (bx1 - bx0) * f
+            mw = (bx1 - bx0) * tr["media_bytes"] / tr["total_bytes"]
+            if mw > 0:  # standard media: a lighter segment after the strict share, never merged into it
+                b.append(f'<rect x="{bx0}" y="{y - 9}" width="{sw + mw:.1f}" height="16" rx="8" fill="url(#tbar)" fill-opacity="0.35"/>')
+            if sw > 0:
+                b.append(f'<rect x="{bx0}" y="{y - 9}" width="{sw:.1f}" height="16" rx="8" fill="url(#tbar)"/>')
+        else:
+            items = tr["checklist"]
+            total = sum(i.get("weight", 1) for i in items)
+            x = bx0
+            for k, it in enumerate(items):
+                w = (bx1 - bx0) * it.get("weight", 1) / total
+                inner_x, inner_w = x + (2 if k else 0), w - (2 if k else 0) - (2 if k < len(items) - 1 else 0)
+                if it["state"] == "done":
+                    b.append(f'<rect x="{inner_x:.1f}" y="{y - 9}" width="{inner_w:.1f}" height="16" rx="8" fill="url(#tbar)"/>')
+                elif it["state"] == "half":
+                    b.append(f'<rect x="{inner_x:.1f}" y="{y - 9}" width="{inner_w / 2:.1f}" height="16" rx="8" fill="url(#tbar)"/>')
+                elif it["state"] == "built":
+                    b.append(f'<rect x="{inner_x + 1:.1f}" y="{y - 8}" width="{inner_w - 2:.1f}" height="14" rx="7" fill="none" '
+                             f'stroke="url(#tbar)" stroke-width="2" stroke-dasharray="5 4"/>')
+                if k < len(items) - 1:  # gap between steps
+                    b.append(f'<rect x="{x + w - 2:.1f}" y="{y - 10}" width="4" height="18" fill="{t["card"]}"/>')
+                x += w
+        b.append(text(1160, y + 5, pct(f), 19, t["text"], 800, "end"))
+        y += 58
+    return svg(W, H, "".join(b), "Side tracks, scored outside the main bar", "".join(defs))
+
+
+def tracks_block(data):
+    out = []
+    for tr in data["tracks"]:
+        out.append(f"#### {tr['name']} — {pct(track_fraction(tr))}")
+        out.append("")
+        out.append(f"_Goal: {tr['goal']}_")
+        out.append("")
+        if tr.get("kind") == "bytes":
+            out.append(f"- {tr['how']}")
+            out.append("")
+            continue
+        out.append("| | Step | Evidence |")
+        out.append("|:-:|---|---|")
+        for it in tr["checklist"]:
+            out.append(f"| {MARK[it['state']]} | {it['label']} | {it.get('evidence', '')} |")
+        out.append("")
+    out.append(f"{MARK['done']} proven · {MARK['half']} half · {MARK['built']} built and tested on the PC, not yet run in the game (scores 0) · {MARK['todo']} not yet")
+    return "\n".join(out)
+
+
 # ----------------------------------------------------------------------------- README blocks
 
-MARK = {"done": "✅", "half": "◐", "todo": "⬜"}
+MARK = {"done": "✅", "half": "◐", "built": "🔧", "todo": "⬜"}
 
 
 def changes_block(data):
@@ -442,6 +530,8 @@ def main():
         files[f"progress-{theme}.svg"] = progress_card(data, frac, overall, theme)
         files[f"milestones-{theme}.svg"] = road(data, frac, theme)
         files[f"stages-{theme}.svg"] = rungs(data, frac, theme)
+        if data.get("tracks"):
+            files[f"tracks-{theme}.svg"] = tracks_card(data, theme)
     for name, content in files.items():
         (OUT / name).write_text(content, encoding="utf-8", newline="\n")
         print(f"  wrote docs/readme/{name} ({len(content):,} bytes)")
@@ -449,6 +539,8 @@ def main():
     readme = README.read_text(encoding="utf-8")
     readme = replace_block(readme, "CHANGES", changes_block(data))
     readme = replace_block(readme, "CHECKLISTS", checklists_block(data, frac))
+    if data.get("tracks"):
+        readme = replace_block(readme, "TRACKS", tracks_block(data))
     readme = re.sub(r"Overall progress: \d+%", f"Overall progress: {pct(overall / 100)}", readme)
     README.write_text(readme, encoding="utf-8", newline="\n")
     print("  updated README.md")
