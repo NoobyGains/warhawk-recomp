@@ -1,9 +1,9 @@
 
 Symptom: OPTIONAL quality patch (apply after 0090; the lead may decline it). The XInput sticks used a per-axis dead zone: each axis was zeroed on its own below 7849, so a diagonal push with a small component on one axis lost it (x=7000 with y=30000 read as straight up) and the stick felt like it snapped to the cross, which matters for flying a Warhawk. The right stick also used the left stick's dead zone (7849) instead of its own (8689).
-Fix: libs/input/cellPad.c: pad_xinput_stick_to_u8 now takes both axes of a stick and applies a radial dead zone (Microsoft's XInput game controller guide recommends it): a circle of radius 7849 (left) or 8689 (right, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE), and outside it the length of the deflection is rescaled from 0 at the circle's edge to 1 at full travel, the direction kept. A push along one axis gives exactly the value the per-axis rule gave (255 at full right, 1 at full left, 189 at 20000); the output stays 1..255 with 128 at rest (never 127). Y is still inverted by 256 minus the value.
-Check: test_pad_xinput_map mode sticks (20,093 checks): one-axis values unchanged, a first step just outside the circle, the old snap case keeps its x, a diagonal inside the circle is centred, 8300 is live on the left stick and dead on the right, and a sweep of 52 angles by 80 lengths (output inside 1..255, centred inside the zone, direction within about 4.5 degrees, length monotonic). The nine 0090 modes still pass (they now use one axis at a time for the extremes) and so do the four test_pad_second_port modes. With a per-axis gate put back, sticks fails ("x >= 148"). git apply --check passes on the run131 toolkit (the builder's tree) after 0090. NOT RUN: with a real pad; whether the larger right-stick zone changes the feel of the game's camera is a judgement for a run.
+Fix: libs/input/cellPad.c: pad_xinput_stick_to_u8 now takes both axes of a stick and applies a radial dead zone (Microsoft's XInput game controller guide recommends it). Both sticks retain direction outside the circle and rescale the deflection from zero at the edge to full travel. The left radius remains 7849 and the right uses its own 8689. With the same radius, the radial and per-axis rules agree for a one-axis push. The output is 1..255 and rests at 128. Byte 127 is a valid small deflection. Y is still inverted by subtracting the value from 256.
+Check: test_pad_xinput_map mode sticks (20,093 checks) checks unchanged cardinal mapping at the left radius, a one-count push beyond the circle that still rounds to 128, the retained diagonal component, a centred input inside the circle, and different responses at 8300 for the two sticks. The 52-angle sweep checks the byte bounds, direction and length. The nine 0090 modes and four test_pad_second_port modes passed in the original host check. The updated assertion and nine mapping modes also passed on candidate-9. A read-only probe found no connected XInput controller on the test machine. In-game controller behavior remains untested.
 diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
-index 6263fee..e7f596b 100644
+index 6263fee..c722f2f 100644
 --- a/libs/input/cellPad.c
 +++ b/libs/input/cellPad.c
 @@ -434,7 +434,8 @@ static void pad_poll_keyboard(void)
@@ -25,8 +25,8 @@ index 6263fee..e7f596b 100644
 + * dead zone is a circle, and outside it the length of the deflection is rescaled so that it starts from 0 at the
 + * circle's edge and reaches 1 at full travel, with the direction kept. The old per-axis dead zone zeroed the slow axis
 + * of a diagonal push (x=7000 with y=30000 read as straight up), a stick that "snaps to the cross" -- bad for flying.
-+ * A push along one axis gives exactly what the per-axis rule gave. Output 0..255, centre 128 (never 127, which aliases
-+ * SELECT+START in the digital bits), not yet inverted. */
++ * A one-axis push matches the per-axis rule at the same radius. Output 1..255, centre 128, before Y inversion.
++ * Byte 127 is a valid small deflection. */
 +static void pad_xinput_stick_to_u8(short rx, short ry, short deadzone, u8* out_x, u8* out_y)
  {
 -    float normalized;
@@ -62,9 +62,12 @@ index 6263fee..e7f596b 100644
  
  /* XInputGetState on a slot with nothing plugged in costs about 140 us (2 us on
 @@ -619,10 +630,15 @@ static void pad_poll_xinput(void)
-          * 128 (256 - x), NOT 255 - x: the latter turns a centered stick into 127,
-          * whose bits (0x7F) alias SELECT+START and can make the guest self-exit.
-          * (via sagemono, PR #42) */
+-         * 128 (256 - x), NOT 255 - x: the latter turns a centered stick into 127,
+-         * whose bits (0x7F) alias SELECT+START and can make the guest self-exit.
+-         * (via sagemono, PR #42) */
++         * 128 (256 - value) keeps the neutral Y byte at 128 under inversion.
++         * Stick values are stored in analog report words, separate from the
++         * digital button flags. */
 -        hs->analog_lx = pad_xinput_stick_to_u8(gp->sThumbLX, PAD_STICK_DEADZONE);
 -        hs->analog_ly = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbLY, PAD_STICK_DEADZONE));
 -        hs->analog_rx = pad_xinput_stick_to_u8(gp->sThumbRX, PAD_STICK_DEADZONE);
@@ -82,7 +85,7 @@ index 6263fee..e7f596b 100644
          /* Triggers */
          hs->trigger_l2 = gp->bLeftTrigger;
 diff --git a/libs/input/tests/test_pad_xinput_map.c b/libs/input/tests/test_pad_xinput_map.c
-index c91cf07..dc3dcfc 100644
+index c91cf07..94f773a 100644
 --- a/libs/input/tests/test_pad_xinput_map.c
 +++ b/libs/input/tests/test_pad_xinput_map.c
 @@ -19,6 +19,8 @@
@@ -107,14 +110,14 @@ index c91cf07..dc3dcfc 100644
 +        next_report(); CHECK(read_pad(0) > 0 && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) == 1);
 +        xi_pad[0].sThumbLX = 20000;                                       /* the same value the per-axis rule gave: 189 */
 +        next_report(); CHECK(read_pad(0) > 0 && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) == 189);
-+        xi_pad[0].sThumbLX = PAD_STICK_DEADZONE + 1;                      /* just outside the circle: a first step, not a jump */
-+        next_report(); CHECK(read_pad(0) > 0 && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) <= 129);
++        xi_pad[0].sThumbLX = PAD_STICK_DEADZONE + 1;                      /* outside the circle, still quantizes to centre */
++        next_report(); CHECK(read_pad(0) > 0 && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) == 128);
 +        /* the old snap: x = 7000 (inside the per-axis zone) with y = 30000 keeps its x now */
 +        xi_pad[0].sThumbLX = 7000; xi_pad[0].sThumbLY = 30000;
 +        next_report(); CHECK(read_pad(0) > 0);
 +        CHECK(word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) >= 128 + 20);
 +        CHECK(word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y) <= 128 - 60);       /* up is small */
-+        /* inside the circle on a diagonal (5000,5000 = 7071 long): centred; at the circle's edge on a diagonal 5600,5600 = 7920: a first step */
++        /* Inside the circle on a diagonal (5000,5000 = 7071 long): centred. */
 +        xi_pad[0].sThumbLX = 5000; xi_pad[0].sThumbLY = 5000;
 +        next_report(); CHECK(read_pad(0) > 0 && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) == 128 && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y) == 128);
 +        /* the right stick has its own, larger zone (8689): 8300 is dead on it and live on the left stick */
