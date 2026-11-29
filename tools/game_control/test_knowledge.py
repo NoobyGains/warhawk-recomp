@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from . import knowledge
 from .knowledge import (Knowledge, NativeEvidence, build_index, ingest_run, ingest_flight_measurement, ingest_boarding,
                         index_dispatch, index_dispatch_phases, DISPATCH_PHASES, RUNTIME_EDGES, _OBSERVER_BUILD,
                         _boarding_setup_images)
@@ -404,7 +405,7 @@ class NativeIndexTests(unittest.TestCase):
     def test_boarding_ingest_replay_dispute_and_copied_source(self):
         receipt,hashes,gate,precommit = self.boarding_fixture()
         settings = {'setup_gate_sha256':'0'*64,'db_path':self.db}
-        with patch('tools.game_control.knowledge._boarding_scene',return_value={'map_id':'multi01'}) as scene:
+        with patch.object(knowledge, '_boarding_scene', return_value={'map_id':'multi01'}) as scene:
             args = (42,receipt,hashes,gate,100)
             self.assertEqual(ingest_boarding(*args,precommit=precommit,**settings)['new_attempts'],1)
             self.assertEqual(ingest_boarding(*args,precommit=precommit,**settings)['new_attempts'],0)
