@@ -210,6 +210,10 @@
   "changes": [
     {
       "date": "29 Nov 2026",
+      "text": "A scripted player walked 22.12 feet from an on-foot spawn to a planned Nemesis and entered its pilot seat with Square in run 231. This completes the navigation checklist's boarding step for the tested Island Outpost route. [Run evidence and verifier](docs/GAME-CONTROL.md#review-an-aircraft-boarding-attempt)"
+    },
+    {
+      "date": "29 Nov 2026",
       "text": "Five level-format packages now rebuild with zero unknown bytes, including the Destroyed Capitol and Archipelago map packages. They add 85,893,836 strict bytes, bringing the unique shipped-asset score to 67.6750%. Across the 29 unique NGP packages, the second pass reduced unresolved bytes from 179,256 to 11,170. [Results and local reader commands](docs/SIDE-TRACKS.md)"
     },
     {
@@ -292,8 +296,8 @@
         },
         {
           "label": "The scripted player walks to an aircraft and boards it",
-          "state": "todo",
-          "evidence": "an end-to-end scripted approach and boarding sequence remains open"
+          "state": "done",
+          "evidence": "run 231: one life, 22.12-ft approach to the planned Nemesis and verified pilot-seat entry"
         }
       ]
     },
