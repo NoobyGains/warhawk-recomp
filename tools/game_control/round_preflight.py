@@ -16,7 +16,8 @@ import re
 from tools.read_match_setup import inspect as inspect_setup
 
 from .capabilities import layout_cases
-from .maps import MODES, resolve_map
+from .maps import MODES, MapAtlas, resolve_map
+from .pad import MAX_REPORTS
 
 
 FIELDS = {
@@ -28,7 +29,7 @@ FIELDS = {
     "number players": "number_players",
     "end game condition": "end_condition",
 }
-PAD = re.compile(rb"\[cellPad\] PAD_FILE press 0x[0-9A-Fa-f]+ port ([01])(?: reports [0-9]+)?\s*\Z")
+PAD = re.compile(rb"\[cellPad\] PAD_FILE press 0x([0-9A-Fa-f]{1,4}) port ([01])(?: reports ([0-9]{1,3}))?\s*\Z")
 PICTURE_SIZE = (1216, 684)
 STOCK_RECTS = {(1296, 759): (40, 49, 1256, 733), (1296, 688): (40, 48, 1256, 664)}
 
@@ -72,7 +73,22 @@ def _screen_case(fields):
         return None
 
 
-def evaluate(case, overview, native, options=None, covered=()):
+def _authorized_case(case, atlas):
+    named = [row for row in layout_cases() if _screen_case(row | {
+        'layout':row.get('name') or row.get('reference_name')
+    }) == case]
+    if named:
+        return len(named) == 1
+    try:
+        matches = [row for row in (atlas or MapAtlas()).layouts(case.map_id)
+                   if row.name and row.scripts and row.shells
+                   and _screen_case({'map':row.map_id,'mode':row.mode,'layout':row.name}) == case]
+    except FileNotFoundError:
+        return False
+    return len(matches) == 1
+
+
+def evaluate(case, overview, native, options=None, covered=(), *, atlas=None):
     """Reconcile observed fields. `review_ready` still needs a gameplay review."""
     if not native:
         return "rejected", "native loopback log and both local pad admissions are required"
@@ -89,6 +105,8 @@ def evaluate(case, overview, native, options=None, covered=()):
     if options is not None and (options.get("tab") != "Game Options" or _screen_case(options) != case
                                 or options.get("time_limit_minutes") != 5):
         return "rejected", "observed Game Options contradict or fail to establish the planned setup"
+    if not _authorized_case(case, atlas):
+        return "rejected", "case is missing or ambiguous in the named base roster and local atlas"
     if case in covered:
         return "repeat", "the same case already has a qualifying native result"
     return "review_ready", "the original result matches the planned five-minute case"
@@ -154,7 +172,8 @@ def _native_log(raw):
             and any(line.startswith(b"[boot] dispatching entry OPD ") for line in header)
             and any(line.startswith(b"[sys_net] PS3_NET_LOOPBACK: host sockets confined to 127.0.0.0/8")
                     for line in header)
-            and {match[1] for line in lines if (match := PAD.fullmatch(line))} == {b"0", b"1"})
+            and {match[2] for line in lines if (match := PAD.fullmatch(line)) and int(match[1],16) > 0
+                 and (match[3] is None or 1 <= int(match[3]) <= MAX_REPORTS)} == {b"0", b"1"})
 
 
 def _frame_time(path, run):
@@ -176,6 +195,8 @@ def main(argv=None):
     parser.add_argument("--overview-rect", nargs=4, type=int, metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"))
     parser.add_argument("--options-rect", nargs=4, type=int, metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"))
     parser.add_argument("--covered", nargs=3, action="append", default=[], metavar=("MAP", "MODE", "LAYOUT"))
+    parser.add_argument("--decode-root", type=Path, help="local layout atlas decode tree")
+    parser.add_argument("--recovery-root", type=Path, help="local atlas recovery root")
     args = parser.parse_args(argv)
     try:
         from rapidocr import RapidOCR
@@ -197,7 +218,9 @@ def main(argv=None):
                                   "EngineConfig.onnxruntime.inter_op_num_threads": 1})
         overview = read_overview(_picture(source["overview"], args.overview_rect), reader)
         options = _options(_picture(source["options"], args.options_rect), reader) if args.options else None
-        status, reason = evaluate(case, overview, _native_log(source["log"]), options, covered)
+        atlas = MapAtlas(**{name:value for name,value in (('decode_root',args.decode_root),
+                                                        ('recovery_root',args.recovery_root)) if value is not None})
+        status, reason = evaluate(case, overview, _native_log(source["log"]), options, covered, atlas=atlas)
     except (ImportError, OSError, ValueError) as error:
         parser.error(str(error))
     print(json.dumps({"run": args.run, "case": asdict(case), "status": status, "reason": reason,
