@@ -29,7 +29,8 @@ class LauncherTests(unittest.TestCase):
             "import json, os, pathlib\n"
             "p = pathlib.Path('probe.json')\n"
             "keys = ['PS3_NET_ONLINE', 'PS3_NET_LOOPBACK', 'PS3_VFS_ROOT', 'PAD_FILE_2',\n"
-            "    'PORT_FOV', 'PORT_FOV_SCALE', 'PORT_FPS_LIMIT', 'PORT_FPS_LOG']\n"
+            "    'PORT_FOV', 'PORT_FOV_SCALE', 'PORT_FPS_LIMIT', 'PORT_FPS_LOG',\n"
+            "    'PS3RECOMP_GCM_FLIP_PACING', 'PS3RECOMP_GCM_FLIP_PACING_TEST']\n"
             "p.write_text(json.dumps({k:os.environ.get(k) for k in keys}))\n"
             "raise SystemExit(23)\n"
         )
@@ -50,6 +51,12 @@ class LauncherTests(unittest.TestCase):
         env = dict(os.environ, PS3_NET_ONLINE="1", PAD_FILE_2="inherited", PORT_FOV="110",
                    PORT_FOV_SCALE="2", PORT_FPS_LIMIT="uncapped", PORT_FPS_LOG="1",
                    PYTHONHOME=sys.base_prefix)
+        pacing_key = "pS3rEcOmP_GcM_fLiP_PaCiNg"
+        for key in list(env):
+            if key.casefold() == pacing_key.casefold():
+                del env[key]
+        env[pacing_key] = "adaptive"
+        env["PS3RECOMP_GCM_FLIP_PACING_TEST"] = "unrelated"
         return subprocess.run(
             ["pwsh", "-NoProfile", "-File", str(self.script), "-PackageRoot", str(self.root),
              "-ExePath", str(exe), "-ElfPath", self.probe.name, *args],
@@ -61,9 +68,10 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(run.returncode, 23, run.stderr)
         data = json.loads((self.root / "vfs/cwd/probe.json").read_text())
         for key in ("PS3_NET_ONLINE", "PAD_FILE_2", "PORT_FOV", "PORT_FOV_SCALE",
-                    "PORT_FPS_LIMIT", "PORT_FPS_LOG"):
+                    "PORT_FPS_LIMIT", "PORT_FPS_LOG", "PS3RECOMP_GCM_FLIP_PACING"):
             self.assertIsNone(data[key], key)
         self.assertEqual(data["PS3_NET_LOOPBACK"], "1")
+        self.assertEqual(data["PS3RECOMP_GCM_FLIP_PACING_TEST"], "unrelated")
         self.assertEqual(Path(data["PS3_VFS_ROOT"]), self.root / "vfs/bdvd")
 
     def test_pc_options_reach_child_and_exact_30_uses_the_host_limiter(self):
@@ -77,6 +85,7 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(data["PORT_FPS_LIMIT"], expected)
                 self.assertIsNone(data["PORT_FOV_SCALE"])
                 self.assertIsNone(data["PORT_FPS_LOG"])
+                self.assertIsNone(data["PS3RECOMP_GCM_FLIP_PACING"])
 
     def test_invalid_or_unsupported_pc_options_fail_before_save_creation(self):
         exe = self.make_option_probe(b"\0NOT_PORT_FOV\0\0PORT_FOV_SCALE\0\0PORT_FPS_LIMIT\0")
