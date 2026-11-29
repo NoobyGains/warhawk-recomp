@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from . import boarding_route
 from .boarding_route import (PadGoal, main, nearest_pad_route, nearest_spawn, observed_right_rate,
                              propose_walk, sampled_static_walk, steer, walking_actor)
 from .world import Route, RouteLeg
@@ -147,7 +148,7 @@ class BoardingRouteTests(unittest.TestCase):
             path.write_text(json.dumps(observed_frame()) + '\n', encoding='utf8')
             for flip, action in ((20, 'walk'), (21, 'unavailable')):
                 out = io.StringIO()
-                with patch('tools.game_control.boarding_route.load_local_world', return_value=Floor()), redirect_stdout(out):
+                with patch.object(boarding_route, 'load_local_world', return_value=Floor()), redirect_stdout(out):
                     main([str(path), '--flip', str(flip), '--slot', '2', '--map', 'multi02',
                           '--waypoint', '10', '0', '2'])
                 output = json.loads(out.getvalue())
