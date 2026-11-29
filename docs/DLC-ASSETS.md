@@ -40,3 +40,11 @@ The full DLC audit covers **478,980,913 unique bytes** across both original arch
 The eight DLC NGP rebuilds recovered **15,380 previously unresolved bytes**. The lighting property stream provided 1,621 typed bytes and 79 alignment bytes. The 95 spherical-harmonic constant slots provided 13,680 typed bytes. All eight NGPs rebuilt byte for byte while preserving the remaining 230,373 unresolved bytes. The DLC and base whole-file strict totals are unchanged.
 
 The local reader accepts a lighting-record offset or a scene-object offset to inspect a bounded lighting stream or terminal spherical-harmonic slot. It passed six synthetic controls and was replayed on two actual lighting records and all 95 DLC slots. [Lighting and spherical-harmonic reader](../tools/read_ngp_lighting.py)
+
+## Collection object and layout evidence
+
+The original `data00p`, `booster01p`, and `booster02p` archives contain **47 Collection layout scripts across seven maps**. Each script rebuilt byte for byte. The scripts contain **180 direct energy-core placement calls** and **94 direct reactor placement calls**, one per team in each layout. Two layouts contain reactor calls and no direct core call. Their source of core placements remains unverified.
+
+The original 01.50 executable links those calls to four model roots for the cores and reactors and their auxiliary scenes. The archive audit checked 59 indexed draw records against the original NGP, PTR, and VRAM companions. The evidence establishes the authored placement inputs and model selection. Live spawning, rendering, collection, and scoring require in-game observation.
+
+The 47-script census covers Collection in the source archives. The installed round-results checklist covers **147 map, mode, and layout combinations** and requires observed round outcomes. Installed map coverage and overall progress use their own evidence. [Round-results checklist](SIDE-TRACKS.md#navigation)
