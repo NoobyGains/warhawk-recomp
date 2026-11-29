@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from . import boarding_route
 from .boarding_route import (PadGoal, main, nearest_pad_route, nearest_spawn, observed_right_rate,
-                             propose_walk, sampled_static_walk, steer, walking_actor)
+                             preflight_approach, propose_walk, sampled_static_walk, steer, walking_actor)
 from .world import Route, RouteLeg
 
 
@@ -155,3 +155,26 @@ class BoardingRouteTests(unittest.TestCase):
                 self.assertEqual((output['flip'], output['action']), (flip, action))
                 self.assertEqual(output['pad_port'], 3 if flip == 20 else None)
                 self.assertEqual(output['planned_line'] is not None, flip == 20)
+
+    def test_preflight_keeps_clear_detour_when_direct_chord_hits_wall(self):
+        class DetourFloor(Floor):
+            def line_of_sight(self, a, b):
+                return not (a[0] < 5 <= b[0] and abs(a[1]) <= 2)
+
+            def route(self, a, b, **kwargs):
+                points = (a, (0, 4, 0), (10, 4, 2), b)
+                legs = tuple(RouteLeg(u, v, 'walk') for u, v in zip(points, points[1:]))
+                return Route(self.map_id, points, legs, 1, 1, 1)
+
+        result = preflight_approach(DetourFloor(), (0, 0, 0), (10, 0, 2))
+        self.assertEqual((result.status, result.direct_clear), ('clear_walk', False))
+        self.assertEqual(result.waypoints[1:3], ((0, 4, 0), (10, 4, 2)))
+
+    def test_preflight_fails_if_graph_leg_or_exact_endpoint_seam_is_blocked(self):
+        floor = Floor(wall=True)
+        for mode, status in (('walk', 'blocked_walk'), ('drop', 'non_walk_route')):
+            floor.route = lambda a, b, **_: Route(floor.map_id, (a, b), (RouteLeg(a, b, mode),), 1, 1, 1)
+            self.assertEqual(preflight_approach(floor, (0, 0, 0), (10, 0, 2)).status, status)
+        floor.route = lambda a, b, **_: Route(floor.map_id, ((6, 0, 1.5), b), (), 1, 1, 1)
+        result = preflight_approach(floor, (0, 0, 0), (10, 0, 2))
+        self.assertEqual((result.status, result.blocked_leg), ('blocked_walk', 0))
