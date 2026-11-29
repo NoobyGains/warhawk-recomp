@@ -7,6 +7,7 @@ feet in the game's z-up world. Heading is degrees counterclockwise from world +x
 from dataclasses import dataclass
 from math import atan2, cos, degrees, dist, hypot, isclose, isfinite, radians, sin
 
+from .boarding import PilotSeat, _life, _pilot_seat, _vacant_target
 from .pad import PadCommand
 
 
@@ -78,6 +79,7 @@ class FlightObservation:
     ground_contact: bool | None = None
     wheel_counts: tuple[int, int] | None = None
     hull_health: tuple[float, float] | None = None
+    native: "NativeFlightBinding | None" = None
 
     @property
     def agl(self):
@@ -98,6 +100,15 @@ class FlightObservation:
                 airborne = False
         return {"life": self.life, "entity": self.vehicle, "role": self.role,
                 "position": self.chassis, "airborne": airborne}
+
+
+@dataclass(frozen=True)
+class NativeFlightBinding:
+    life: tuple[int, int, int, int, int] | None
+    epoch_available: bool
+    vacant_seat: PilotSeat | None
+    occupied_seat: PilotSeat | None
+    seat_conflict: bool
 
 
 def _clear(world, segments):
@@ -132,9 +143,9 @@ def from_snapshot(frame, slot, *, run, round_id, world=None, mount_target=None,
                   landing_site=None, turn_right=True, life_id=None):
     """Adapt schema-1 native data, plus optional map facts; identity fields come from the run driver.
 
-    mount_target must identify a reachable aircraft at the interaction prompt. landing_site
-    is the caller's approval of the footprint under the aircraft, including dynamic hazards.
-    If the caller tracks respawn generations pass its life_id. Fall back to the native pawn.
+    mount_target identifies a reachable aircraft selected by the caller. A native boarding
+    selection must independently agree. landing_site is the caller's approval of the footprint
+    under the aircraft, including dynamic hazards. life_id remains the public motion-event ID.
     """
     if frame.get("schema") != 1:
         raise ValueError("expected observer schema 1")
@@ -143,7 +154,8 @@ def from_snapshot(frame, slot, *, run, round_id, world=None, mount_target=None,
         raise ValueError("flight snapshot belongs to a different run or round")
     if world is not None and frame.get("map_id") is not None and frame["map_id"] != world.map_id:
         raise ValueError("flight terrain and snapshot map differ")
-    rows = [r for r in frame.get("players", ()) if r.get("slot") == slot]
+    players = frame.get("players", ())
+    rows = [r for r in players if r.get("slot") == slot]
     if len(rows) > 1:
         raise ValueError("duplicate local player slot")
     p = rows[0] if rows else {}
@@ -177,13 +189,26 @@ def from_snapshot(frame, slot, *, run, round_id, world=None, mount_target=None,
                 wheel_counts = (fresh, total)
     hp, max_hp = v.get("hull_health"), v.get("hull_max_health")
     hull_health = (hp, max_hp) if _number(hp) and _number(max_hp) and 0 <= hp <= max_hp and max_hp > 0 else None
+    native_life = _life(p)
+    if native_life and any(sum(r.get(field) == p[field] for r in players) != 1
+                           for field in ("pawn_id", "network_slot", "pad_port")):
+        native_life = None
+    vacant = _vacant_target(p, frame.get("flip")) if role == "on_foot" else None
+    occupied = _pilot_seat(v) if role == "aircraft_pilot" else None
+    claimed = vacant or occupied
+    conflict = claimed is not None and any(
+        r is not p and isinstance(r.get("vehicle"), dict)
+        and type(r["vehicle"].get("seat_id")) is int and r["vehicle"]["seat_id"] == claimed.seat_id
+        for r in players
+    )
+    native = NativeFlightBinding(native_life, "life_epoch" in p, vacant, occupied, conflict)
     return FlightObservation(
         run, round_id, frame.get("flip"), game_ms / 1000 if _number(game_ms) else None, slot,
         life_id if life_id is not None else p.get("pawn_id"), role, v.get("vehicle_id"),
         pos, heading, v.get("ship_state_id"), clearance,
         "decoded_static_collision" if clearance is not None else None, mount_target,
         overhead, ahead, turn, landing_site, wheel_contact if type(wheel_contact) is bool else None,
-        wheel_counts, hull_health,
+        wheel_counts, hull_health, native,
     )
 
 
@@ -209,6 +234,8 @@ class FlightPolicy:
         self.phase = "select"
         self.identity = None
         self.target = None
+        self.native_life = None
+        self.expected_seat = None
         self.vehicle = None
         self.last = None
         self.phase_start = None
@@ -255,6 +282,15 @@ class FlightPolicy:
         previous = self.last
         if previous and (obs.flip <= previous.flip or obs.game_s <= previous.game_s):
             return self._reply("waiting for a fresh simulation sample")
+        native = obs.native
+        life = native.life if native else None
+        if self.native_life is not None and life != self.native_life:
+            return self._stop("native pawn, life epoch or pad binding changed or disappeared")
+        if native and native.epoch_available and life is None:
+            return self._reply("waiting for a complete native life and pad binding")
+        if native and native.seat_conflict:
+            return self._stop("another local player reports the same native pilot seat")
+        self.native_life = life
         self.last = obs
         self.horizontal = self.vertical = None
         elapsed = None
@@ -276,6 +312,11 @@ class FlightPolicy:
                 return self._reply("waiting for the pilot seat after SQUARE")
             if obs.mount_target is None:
                 return self._reply("select a reachable aircraft and approach its pilot seat")
+            if native:
+                seat = native.vacant_seat
+                if life is None or seat is None or type(obs.mount_target) is not int or seat.vehicle_id != obs.mount_target:
+                    return self._reply("waiting for the exact vacant native pilot seat and pawn binding")
+                self.expected_seat = seat
             self.target = obs.mount_target
             self._phase("mount", obs)
             return self._reply("mount selected aircraft", ("SQUARE",), 60)
@@ -285,6 +326,8 @@ class FlightPolicy:
             return self._stop("local player does not occupy the pilot seat")
         if self.target is not None and self.target != obs.vehicle:
             return self._stop("mounted a different vehicle")
+        if self.expected_seat is not None and (native is None or native.occupied_seat != self.expected_seat):
+            return self._stop("mounted pilot seat differs from the selected native identity")
         if self.vehicle is not None and self.vehicle != obs.vehicle:
             return self._stop("aircraft changed")
         self.vehicle = obs.vehicle
