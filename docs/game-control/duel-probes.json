@@ -1,0 +1,87 @@
+{
+  "hypotheses": [
+    "saved_replay_has_no_candidate_alignment",
+    "saved_pad_reader_never_admitted_p1_r1",
+    "saved_first_round_shows_a_kill_missed_by_review",
+    "native_target_never_selects_p2",
+    "pistol_spawn_missing_after_r1",
+    "pistol_spawns_without_attributed_damage",
+    "attributed_damage_stays_nonlethal",
+    "lethal_damage_without_matching_credit"
+  ],
+  "available": [
+    "run_220_pad_log",
+    "run_220_first_round_screens",
+    "run_220_duel_replay",
+    "locally_built_native_observer",
+    "checked_two_pad_duel_plan"
+  ],
+  "observations": {
+    "read-run-220-pad-admission": "r1_admitted",
+    "read-run-220-first-round-score": "zero_kills",
+    "replay-run-220-alignment": "two_candidate_aligned_frames"
+  },
+  "probes": [
+    {
+      "id": "read-run-220-pad-admission",
+      "game_seconds": 0,
+      "requires": ["run_220_pad_log"],
+      "evidence": "Run 220 contains 69 native port-0 PAD_FILE admissions for mask 0x0800, including the early warm-up input. This records native pad admission and does not identify a weapon shot.",
+      "predictions": {"saved_pad_reader_never_admitted_p1_r1": "no_r1_admission"}
+    },
+    {
+      "id": "read-run-220-first-round-score",
+      "game_seconds": 0,
+      "requires": ["run_220_first_round_screens"],
+      "evidence": "Run 220 t794 and t800 show the first Island Outpost Death Match / Main Base results. The Overview has zero kills, one death and ten minutes played. Both named score rows show zero kills.",
+      "predictions": {"saved_first_round_shows_a_kill_missed_by_review": "positive_kill_score"}
+    },
+    {
+      "id": "replay-run-220-alignment",
+      "game_seconds": 0,
+      "requires": ["run_220_duel_replay"],
+      "evidence": "Saved visual and geometry replay marked t432 and t436 aligned at about 57.1 world units, with clear static LOS. The screenshots and camera peeks are approximate time matches. Native target identity and damage attribution were not measured by this replay.",
+      "predictions": {"saved_replay_has_no_candidate_alignment": "no_candidate_aligned_frames"}
+    },
+    {
+      "id": "trace-bounded-pistol-chain",
+      "game_seconds": 520,
+      "requires": ["locally_built_native_observer", "checked_two_pad_duel_plan"],
+      "method": "Use the checked offline two-pad duel with the observer. Require a live round, stable P1 and P2 pawn identities, fresh alignment and captured pad admission. Check native aim selection, committed pistol spawn, subsequent attributable P2 damage, health reaching zero and matching P1 credit. Classify the first broken link only when collection and prerequisites hold through the bounded trial. Cross-check first-round scores separately when they become available.",
+      "budget": "Estimated seconds from process start to a usable gameplay trace. A completed first round and reviewed score screen take longer.",
+      "predictions": {
+        "native_target_never_selects_p2": "no_native_target",
+        "pistol_spawn_missing_after_r1": "no_pistol_spawn",
+        "pistol_spawns_without_attributed_damage": "spawn_without_attributed_damage",
+        "attributed_damage_stays_nonlethal": "positive_nonlethal_damage",
+        "lethal_damage_without_matching_credit": "lethal_damage_without_credit"
+      }
+    },
+    {
+      "id": "check-native-target-and-pistol-spawn",
+      "game_seconds": 350,
+      "requires": ["locally_built_native_observer", "checked_two_pad_duel_plan"],
+      "method": "Look for P1 selecting the current P2 pawn at a fresh alignment. After one admitted R1 pulse in the confirmed pistol setting, check for a committed spawn from that P1 pawn. Use the same identity and round checks as the full probe. This can stop before any damage or credit observation.",
+      "predictions": {
+        "native_target_never_selects_p2": "no_native_target",
+        "pistol_spawn_missing_after_r1": "no_pistol_spawn",
+        "pistol_spawns_without_attributed_damage": "pistol_spawn_seen",
+        "attributed_damage_stays_nonlethal": "pistol_spawn_seen",
+        "lethal_damage_without_matching_credit": "pistol_spawn_seen"
+      }
+    },
+    {
+      "id": "check-visual-versus-native-target",
+      "game_seconds": 300,
+      "requires": ["locally_built_native_observer", "checked_two_pad_duel_plan"],
+      "method": "Hold the controlled view through two fresh aligned samples and check whether the native P1 target equals the current P2 pawn. Keep visual red, geometry and native selection as separate observations. A missing, stale or invalid sample leaves the probe inconclusive.",
+      "predictions": {
+        "native_target_never_selects_p2": "no_native_target",
+        "pistol_spawn_missing_after_r1": "p2_selected",
+        "pistol_spawns_without_attributed_damage": "p2_selected",
+        "attributed_damage_stays_nonlethal": "p2_selected",
+        "lethal_damage_without_matching_credit": "p2_selected"
+      }
+    }
+  ]
+}
