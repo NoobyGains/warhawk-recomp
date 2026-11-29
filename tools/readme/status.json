@@ -1,5 +1,5 @@
 {
-  "updated": "28 Nov 2026",
+  "updated": "29 Nov 2026",
   "current": {
     "eyebrow": "CURRENT MILESTONE",
     "title": "Rung 3",
@@ -209,6 +209,10 @@
   ],
   "changes": [
     {
+      "date": "29 Nov 2026",
+      "text": "Sky slabs fixed at the spot where they showed: on the blue base's helipad the flat and then blocky cloud slabs are gone, with soft clouds in their place, in two test runs. The cloud picture is stored tiled and was copied row by row; the fix fills it the way the game lays it out. The washed-out sky tint and the bright white ground markings are still open."
+    },
+    {
       "date": "28 Nov 2026",
       "text": "Game data decoding: about 82% of the game's data by size is decoded and checked. About 62% passes the strict test (every byte belongs to a named field, and each file rebuilds byte for byte from the decoded values): textures, level graphics, shaders, sound banks, map scripts, language tables and the small data formats. Another 20% is standard audio, video and images, whose containers rebuild exactly and whose streams decode without errors. The level files are 99.8% decoded and already rebuild byte for byte; under 0.5 MB is still being worked out. Only the decoders and format notes stay in the project; no game data is published."
     },
@@ -227,10 +231,6 @@
     {
       "date": "28 Nov 2026",
       "text": "Frame rate measured with the game's 30 fps limit switched off: menus run at over 500 fps, the Training level at about 36. The limit is not what holds play back: each frame's processor work is, mostly waiting for SPU jobs. A frame-rate option and the first speed patches are being tested next. PC features in progress: raw mouse look, key bindings and a field-of-view setting."
-    },
-    {
-      "date": "28 Nov 2026",
-      "text": "Sky slabs: in a test run the first fix turned the flat yellow slabs into blocky cloud-textured slabs. The rest of the fault is found: the cloud picture is stored swizzled (tiled) and was copied row by row. A second fix is written and waiting for a test run."
     },
     {
       "date": "28 Nov 2026",
