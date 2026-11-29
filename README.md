@@ -21,7 +21,7 @@ The 01.50 Ghidra export contains 22,217 catalogued PowerPC entries with nonempty
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/progress-dark.svg">
-  <img src="docs/readme/progress-light.svg" width="100%" alt="Overall progress: 49%">
+  <img src="docs/readme/progress-light.svg" width="100%" alt="Overall progress: 53%">
 </picture>
 
 ### Side tracks
@@ -90,6 +90,7 @@ _Goal: mouse look, key bindings, field of view, ultrawide and upscaling working 
 <!-- CHANGES:START -->
 _Last updated 29 Nov 2026._
 
+- **29 Nov 2026** · Run 236 joined three and then four local players and checked independent scripted camera input in every occupied view. The round was closed before results; physical controllers remain untested. [Evidence](docs/LOCAL-SPLIT-SCREEN.md)
 - **29 Nov 2026** · A scripted player walked 22.12 feet from an on-foot spawn to a planned Nemesis and entered its pilot seat with Square in run 231. This completes the navigation checklist's boarding step for the tested Island Outpost route. [Run evidence and verifier](docs/GAME-CONTROL.md#review-an-aircraft-boarding-attempt)
 - **29 Nov 2026** · Five level-format packages now rebuild with zero unknown bytes, including the Destroyed Capitol and Archipelago map packages. They add 85,893,836 strict bytes, bringing the unique shipped-asset score to 67.6750%. Across the 29 unique NGP packages, the second pass reduced unresolved bytes from 179,256 to 11,170. [Results and local reader commands](docs/SIDE-TRACKS.md)
 - **29 Nov 2026** · Side-track checks advanced. A scripted player walked around a parapet, the native menu followed both tested frame caps, and the Training field-of-view override matched the expected world projection. A new scan resolved 74,060 previously unknown bytes across 29 unique NGP packages. [Results and tracking](docs/SIDE-TRACKS.md)
@@ -143,12 +144,12 @@ _Last updated 29 Nov 2026._
 | ⬜ | Three gate runs out of three | waiting for the full route, kill included |
 | ⬜ | Two real controllers | scripted pads so far |
 
-#### Rung 4 · All maps and modes — 6%
+#### Rung 4 · All maps and modes — 16%
 
 | | Check | Evidence |
 |:-:|---|---|
 | 2/147 | Five-minute map, mode and layout combinations playing through round end | Island Outpost Team Death Match: Island Battle (run 168) and Dogfight (run 221) |
-| ⬜ | Three and four player split-screen | not tried |
+| ✅ | Three and four player split-screen | run 236: three then four local views, each responding independently to scripted camera input; a full four-player round and physical pads remain untested |
 | ◐ | Settings and stats save and reload | settings save and reload; stats not checked |
 
 ✅ proven · ◐ half (seen, but not yet in the full setting) · ⬜ not yet

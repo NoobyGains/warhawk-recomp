@@ -80,7 +80,7 @@ python -B tools/game_control/native/stage_split_four.py --verify --output $quad
 python -B -m unittest discover -s tools/game_control/native -p test_stage_split_four.py -v
 ```
 
-Build using the earlier recipe with `$quad` in place of `$overlay`. Set `PORT_SPLIT_OBSERVER_PLAYERS=3` or `4` alongside the normal observer and loopback settings; absent this setting, the original two-row behavior is preserved. Missing actor slots remain unavailable and duplicate reverse identity matches are rejected. The stage records hashes and leaves the input tree untouched. This standalone variant is not combined with the boarding or wheel overlay. Three- and four-player gameplay and viewport ownership remain unverified until tested in a game.
+Build using the earlier recipe with `$quad` in place of `$overlay`. Set `PORT_SPLIT_OBSERVER_PLAYERS=3` or `4` alongside the normal observer and loopback settings; absent this setting, the original two-row behavior is preserved. Missing actor slots remain unavailable and duplicate reverse identity matches are rejected. The stage records hashes and leaves the input tree untouched. This standalone variant is not combined with the boarding or wheel overlay. [Run 236](../../../docs/LOCAL-SPLIT-SCREEN.md) verified separate three- and four-player views and scripted camera input; physical controllers and a complete four-player round remain untested.
 
 With MinGW g++ available, this compiles the staged observer into a synthetic-memory host test and runs it without the game:
 
