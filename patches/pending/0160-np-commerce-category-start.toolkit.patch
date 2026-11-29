@@ -1,0 +1,257 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Warhawk Recomp <patches@warhawk-recomp.invalid>
+Date: Sun, 29 Nov 2026 17:33:44 +0000
+Subject: [PATCH] 0160 Register offline NP commerce category start
+
+The offline Local Games menu calls the first-generation product category
+import with no commerce context. Missing registration currently routes
+the call through the generic unresolved-import success fallback.
+
+Register the import in the generated HLE table through the normal export
+declaration. Return the offline compatibility result without reading or
+writing guest memory. Keep an explicit handler marker for route diagnosis.
+
+The fixture compiles the actual table with the selected entry. It fails
+with no registration on the public series baseline and passes with one
+binding, CELL_OK, unchanged guest memory and no mapped guest memory.
+---
+ libs/network/sceNpCommerce.c                  |  16 ++-
+ libs/network/sceNpCommerce.h                  |   4 +
+ .../network/tests/test_np_commerce_category.c | 101 ++++++++++++++++++
+ tools/test_np_commerce_category.py            |  67 ++++++++++++
+ 4 files changed, 187 insertions(+), 1 deletion(-)
+ create mode 100644 libs/network/tests/test_np_commerce_category.c
+ create mode 100644 tools/test_np_commerce_category.py
+
+diff --git a/libs/network/sceNpCommerce.c b/libs/network/sceNpCommerce.c
+index f0949de..1e514c8 100644
+--- a/libs/network/sceNpCommerce.c
++++ b/libs/network/sceNpCommerce.c
+@@ -2,7 +2,8 @@
+  * ps3recomp - sceNpCommerce HLE implementation
+  *
+  * Offline stub. Store requests return NOT_CONNECTED; games typically handle
+- * this gracefully with "store unavailable" UI.
++ * this gracefully with "store unavailable" UI. The first-version category
++ * request below preserves the offline menu return value.
+  *
+  * NOTE: lifecycle + category-contents entry points (Init/Term/CreateCtx/
+  * DestroyCtx/GetCategoryContentsStart/DoCheckoutFinishAsync) live in
+@@ -16,6 +17,19 @@
+ #include <string.h>
+ #include "../../runtime/ppu/ppu_memory.h"   /* vm_write*: guest EA -> host, byte-swapped */
+ 
++/* First-version commerce is imported by sceNp. The offline menu calls
++ * category start with no commerce context. Preserve the successful HLE
++ * return without a request ID, a completion callback, or a store session. */
++s32 sceNpCommerceGetProductCategoryStart(u32 ctx_id, const char* category_id,
++                                         s32 lang_code, u32* req_id)
++{
++    (void)category_id;
++    (void)req_id;
++    printf("[sceNpCommerce] GetProductCategoryStart(ctx_id=%u, lang_code=%d) -> "
++           "CELL_OK, req_id not written (offline)\n", ctx_id, lang_code);
++    return CELL_OK;
++}
++
+ s32 sceNpCommerce2GetCategoryInfo(SceNpCommerce2Ctx ctx,
+                                     SceNpCommerce2CategoryInfo* info)
+ {
+diff --git a/libs/network/sceNpCommerce.h b/libs/network/sceNpCommerce.h
+index a5bc220..72941b5 100644
+--- a/libs/network/sceNpCommerce.h
++++ b/libs/network/sceNpCommerce.h
+@@ -75,6 +75,10 @@ s32 sceNpCommerce2GetResult(SceNpCommerce2Ctx ctx, s32* result);
+ s32 sceNpCommerce2DoEntitlementListStartAsync(SceNpCommerce2Ctx ctx);
+ s32 sceNpCommerce2DoEntitlementListFinishAsync(SceNpCommerce2Ctx ctx);
+ 
++/* First-version commerce request (module sceNp). */
++s32 sceNpCommerceGetProductCategoryStart(u32 ctx_id, const char* category_id,
++                                         s32 lang_code, u32* req_id);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/libs/network/tests/test_np_commerce_category.c b/libs/network/tests/test_np_commerce_category.c
+new file mode 100644
+index 0000000..0731276
+--- /dev/null
++++ b/libs/network/tests/test_np_commerce_category.c
+@@ -0,0 +1,101 @@
++/*
++ * Exercise the real generated registration for the first-version offline
++ * commerce stub and check its return and guest-memory contract.
++ */
++#undef NDEBUG
++#include "../sceNpCommerce.c"
++
++#include <assert.h>
++#include <stdint.h>
++#include <stdlib.h>
++
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active = 0;
++uint32_t g_ww_lo = 0, g_ww_hi = 0;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++int  spu_coh_is_reserved(uint32_t addr) { (void)addr; return 0; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++void spu_coh_notify_write(uint32_t addr) { (void)addr; }
++void ps3_ww_report_inline(uint32_t addr, uint64_t val, int width) { (void)addr; (void)val; (void)width; }
++
++#define NID_GPC_START 0x26F33146u
++
++static void*    g_handler;
++static unsigned g_bound;
++
++/* The registration sink the generated table calls (the runtime's own lives in ppu_hle.cpp). */
++void ps3_hle_register(unsigned int nid, const char* name, void* handler)
++{
++    if (nid != NID_GPC_START) return;
++    g_bound++;
++    g_handler = handler;
++    assert(name && strcmp(name, "sceNpCommerceGetProductCategoryStart") == 0);
++}
++struct ppu_context;
++void ps3_hle_register_ctx(unsigned nid, const char* name, void (*fn)(struct ppu_context*))
++{
++    (void)name; (void)fn;
++    assert(nid != NID_GPC_START);   /* a plain handler, not a context handler */
++}
++void ppu_hle_register_all(void);
++
++typedef uint64_t (*hle_generic)(uint64_t, uint64_t, uint64_t, uint64_t,
++                                uint64_t, uint64_t, uint64_t, uint64_t);
++
++#define MEM_SIZE 0x10000u
++#define CATEGORY 0x1000u
++#define REQ_ID   0x2000u
++
++static uint8_t mem[MEM_SIZE];
++static uint8_t before[MEM_SIZE];
++
++static void expect_ok_and_untouched(hle_generic fn, uint64_t r3, uint64_t r4, uint64_t r5, uint64_t r6,
++                                    uint64_t r7, uint64_t r8, uint64_t r9, uint64_t r10, const char* what)
++{
++    memcpy(before, mem, MEM_SIZE);
++    const uint64_t r = fn(r3, r4, r5, r6, r7, r8, r9, r10);
++    if ((uint32_t)r != 0u) {
++        fprintf(stderr, "FAIL (%s): returned 0x%08X, the emulator answers CELL_OK\n", what, (unsigned)(uint32_t)r);
++        exit(1);
++    }
++    if (memcmp(before, mem, MEM_SIZE) != 0) {
++        fprintf(stderr, "FAIL (%s): guest memory changed; the emulator writes nothing\n", what);
++        exit(1);
++    }
++}
++
++int main(void)
++{
++    vm_base = mem;
++    ppu_vm_size = MEM_SIZE;
++
++    ppu_hle_register_all();
++    if (!g_handler) {
++        fprintf(stderr, "FAIL: no handler bound to NID 0x%08X (sceNpCommerceGetProductCategoryStart); "
++                        "the unresolved-import default would fake its answer\n", NID_GPC_START);
++        return 1;
++    }
++    assert(g_bound == 1);
++    hle_generic fn = (hle_generic)g_handler;
++
++    memset(mem, 0xA5, MEM_SIZE);
++    memcpy(mem + CATEGORY, "TEST-CATEGORY", sizeof "TEST-CATEGORY");
++    mem[REQ_ID] = 0xDE; mem[REQ_ID + 1] = 0xAD; mem[REQ_ID + 2] = 0xBE; mem[REQ_ID + 3] = 0xEF;
++
++    expect_ok_and_untouched(fn, 0, CATEGORY, 0, REQ_ID, 0, 0, 0, 0, "offline call");
++    expect_ok_and_untouched(fn, 0, 0, 0, 0, 0, 0, 0, 0, "NULL category and req_id");
++    expect_ok_and_untouched(fn, 7, CATEGORY, 1, REQ_ID, 0, 0, 0, 0, "another ctx and language");
++
++    mem[MEM_SIZE - 1] = 'A';
++    expect_ok_and_untouched(fn, 0, MEM_SIZE - 1, 0, UINT32_MAX, 0, 0, 0, 0,
++                            "nonterminated final guest byte");
++    vm_base = NULL;
++    ppu_vm_size = 0;
++    expect_ok_and_untouched(fn, 0, UINT32_MAX, 0, UINT32_MAX, 0, 0, 0, 0,
++                            "no mapped guest memory");
++
++    puts("NP commerce GetProductCategoryStart: registered as 0x26F33146, CELL_OK, nothing written: PASS");
++    return 0;
++}
+diff --git a/tools/test_np_commerce_category.py b/tools/test_np_commerce_category.py
+new file mode 100644
+index 0000000..b8a1764
+--- /dev/null
++++ b/tools/test_np_commerce_category.py
+@@ -0,0 +1,67 @@
++#!/usr/bin/env python3
++"""Build and run libs/network/tests/test_np_commerce_category.c against the REAL generated
++HLE registration table, so the test fails while NID 0x26F33146
++(sceNpCommerceGetProductCategoryStart) has no handler.
++
++The table is generated with gen_hle_nids.py --all, the same invocation the port build uses,
++then cut down to this one NID's registration line so the fixture links without the rest of
++the runtime.
++
++POSIX: cc / c++ from PATH (or CC / CXX). Windows: clang-cl from CLANG_CL or PATH, run inside
++a Visual Studio developer environment (vcvars64.bat), which provides INCLUDE and LIB. When no
++compiler is usable the script exits 2: a missing toolchain is never reported as a pass.
++"""
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++NID = "0x26F33146"
++TEST = ROOT / "libs" / "network" / "tests" / "test_np_commerce_category.c"
++
++
++def cut_table(text):
++    keep = []
++    for line in text.splitlines():
++        is_reg = "ps3_hle_register(0x" in line or "ps3_hle_register_ctx(0x" in line
++        if not is_reg or NID in line:
++            keep.append(line)
++    return "\n".join(keep) + "\n"
++
++
++def main():
++    with tempfile.TemporaryDirectory(prefix="np-commerce-category-") as d:
++        tmp = Path(d)
++        table = tmp / "nids.cpp"
++        subprocess.run([sys.executable, "-B", str(ROOT / "tools" / "gen_hle_nids.py"),
++                        "--all", "--out", str(table)], check=True)
++        full = table.read_text(encoding="utf-8")
++        lines = [l for l in full.splitlines() if NID in l and "ps3_hle_register" in l]
++        print(f"generated table: {len(lines)} registration line(s) for {NID}")
++        table.write_text(cut_table(full), encoding="utf-8")
++        inc = ["-I" + str(ROOT / "include"), "-I" + str(ROOT / "libs" / "system")]
++        if sys.platform == "win32":
++            cl = os.environ.get("CLANG_CL") or shutil.which("clang-cl")
++            if not cl or not os.environ.get("INCLUDE"):
++                print("NO TOOLCHAIN: needs clang-cl and a Visual Studio developer environment (vcvars64.bat)")
++                return 2
++            exe = tmp / "fixture.exe"
++            cmd = [cl, "/nologo", "/W1", "/D_CRT_SECURE_NO_WARNINGS", "/I" + str(ROOT / "include"),
++                   "/I" + str(ROOT / "libs" / "system"), str(TEST), str(table), "/Fe:" + str(exe)]
++        else:
++            cc = os.environ.get("CC", "cc")
++            cxx = os.environ.get("CXX", "c++")
++            exe = tmp / "fixture"
++            subprocess.run([cc, "-std=gnu17", "-UNDEBUG", *inc, "-c", str(TEST), "-o", str(tmp / "t.o")],
++                           check=True, cwd=tmp)
++            subprocess.run([cxx, "-c", str(table), "-o", str(tmp / "n.o")], check=True, cwd=tmp)
++            cmd = [cxx, str(tmp / "t.o"), str(tmp / "n.o"), "-o", str(exe)]
++        subprocess.run(cmd, check=True, cwd=tmp)
++        return subprocess.run([str(exe)], cwd=tmp, timeout=30).returncode
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+-- 
+2.54.0.windows.1
+
