@@ -40,6 +40,7 @@ def main(argv=None):
         "cloud-probe": ("cloud_probe", "compare the cloud shader's sampled surfaces across captures"),
         "graphics-settings": ("graphics_settings", "compare graphics setting readers and recorded overrides"),
         "pilot": ("pilot", "plan or execute a bounded flight using observed aircraft state"),
+        "aircraft-routes": ("aircraft_routes", "rank reviewed walking approaches from a native spawn sample"),
     }
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments and arguments[0] in modules:
