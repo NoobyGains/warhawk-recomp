@@ -10,15 +10,22 @@ The port's changes to the [ps3recomp](https://github.com/sp00nznet/ps3recomp) to
 
 ## Apply the series
 
-Line endings matter: one patch converts a file to CRLF, so turn off Git's line-ending conversion for the toolkit checkout.
+Run this from the root of your Warhawk checkout. Use a fresh sibling toolkit directory. The source regenerator verifies the base commit, so stage the patches and check the resulting tree before building.
 
 ```powershell
-git -c core.autocrlf=false clone https://github.com/sp00nznet/ps3recomp
-cd ps3recomp
-git config core.autocrlf false
-git checkout d81c393
-git am --keep-cr ..\warhawk-recomp\patches\ps3recomp\*.patch
-git rev-parse "HEAD^{tree}"
+$patchFiles = @(Get-ChildItem -LiteralPath 'patches/ps3recomp' -Filter '*.patch' -File | Sort-Object Name)
+if ($patchFiles.Count -eq 0) { throw 'The public patch directory is empty.' }
+git -c core.autocrlf=false clone https://github.com/sp00nznet/ps3recomp ../ps3recomp
+if ($LASTEXITCODE -ne 0) { throw 'Toolkit clone failed.' }
+git -C ../ps3recomp config core.autocrlf false
+if ($LASTEXITCODE -ne 0) { throw 'Toolkit line-ending setup failed.' }
+git -C ../ps3recomp checkout d81c393
+if ($LASTEXITCODE -ne 0) { throw 'Pinned toolkit checkout failed.' }
+foreach ($patch in $patchFiles) {
+    git -C ../ps3recomp apply --index --whitespace=nowarn $patch.FullName
+    if ($LASTEXITCODE -ne 0) { throw "Patch failed: $($patch.Name)" }
+}
+git -C ../ps3recomp write-tree
 ```
 
 The last line must print `c654980b571be41aafabdc849e7ae4cd9e2ca80f`. That is the exact toolkit tree of candidate-4, checked on 28 Nov 2026 by applying these files to a fresh checkout. Any other value means a patch did not apply cleanly.

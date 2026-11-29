@@ -183,8 +183,8 @@ New-Item -ItemType Directory -Path $output -ErrorAction Stop | Out-Null
 $logs = Join-Path $output 'logs'
 New-Item -ItemType Directory -Path $logs -ErrorAction Stop | Out-Null
 $runManifest = Join-Path $output 'source-build-manifest.json'
-$host = Join-Path $output 'host'
-$hostManifest = "$host.manifest.json"
+$hostProject = Join-Path $output 'host'
+$hostManifest = "$hostProject.manifest.json"
 $ppuRoot = Join-Path $output 'ppu'
 $ppu = Join-Path $ppuRoot 'lifted'
 $spu = Join-Path $output 'spu'
@@ -205,7 +205,7 @@ $record = [ordered]@{
         patch_bundle = $(if ($PatchBundleRoot) { $bundle } else { $null })
     }
     outputs = [ordered]@{
-        host = $host
+        host = $hostProject
         host_manifest = $hostManifest
         ppu = $ppu
         spu = $spu
@@ -223,7 +223,7 @@ try {
             '-Candidate', $Candidate, '-SourceRepo', $baseToolkit, '-Destination', $toolkit)
     }
     Run-Step '02-prepare-host' $python @('-B', (Join-Path $repo 'tools/prepare_host_project.py'),
-        '--template', (Join-Path $toolkit 'templates/project'), '--output', $host,
+        '--template', (Join-Path $toolkit 'templates/project'), '--output', $hostProject,
         '--manifest', $hostManifest)
     Run-Step '03-regenerate-ppu' $python @('-B', (Join-Path $repo 'tools/regenerate_ppu.py'),
         '--elf', $elf, '--toolkit', $toolkit, '--expected-toolkit-commit',
@@ -232,7 +232,7 @@ try {
         '--elf', $elf, '--toolkit', $toolkit, '--out', $spu)
 
     $nativeArgs = @('-NoProfile', '-File', (Join-Path $repo 'tools/build_native.ps1'),
-        '-ToolkitRoot', $toolkit, '-ProjectRoot', $host, '-PpuRoot', $ppu,
+        '-ToolkitRoot', $toolkit, '-ProjectRoot', $hostProject, '-PpuRoot', $ppu,
         '-SpuRoot', $spu, '-FfmpegRoot', $ffmpeg, '-ManifestPath', $sourceManifest,
         '-Candidate', $Candidate, '-OutputRoot', $native)
     if ($ClangPath) { $nativeArgs += @('-ClangPath', (FullPath $ClangPath)) }
