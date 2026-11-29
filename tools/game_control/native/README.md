@@ -69,6 +69,28 @@ From this directory in PowerShell with the x64 Native Tools environment loaded a
 
 The test compiles both the production observer source and a synthetic in-process fixture with `/W4 /WX`. It checks opt-in, independent slot and viewport mapping, concurrent file reading, aim state, pilot state, damage, credited kills, and shutdown-stage filtering. It emits `synthetic.jsonl` in the chosen test directory for the independent Python parser. It writes no game data and launches no game.
 
+## Optional three- and four-player observer
+
+Starting with the verified split observer overlay above, prepare a separate opt-in observer for three or four local slots:
+
+```powershell
+$quad = 'D:/local/warhawk-four-observer'
+python -B tools/game_control/native/stage_split_four.py --base $overlay --output $quad
+python -B tools/game_control/native/stage_split_four.py --verify --output $quad
+python -B -m unittest discover -s tools/game_control/native -p test_stage_split_four.py -v
+```
+
+Build using the earlier recipe with `$quad` in place of `$overlay`. Set `PORT_SPLIT_OBSERVER_PLAYERS=3` or `4` alongside the normal observer and loopback settings; absent this setting, the original two-row behavior is preserved. Missing actor slots remain unavailable and duplicate reverse identity matches are rejected. The stage records hashes and leaves the input tree untouched. This standalone variant is not combined with the boarding or wheel overlay. Three- and four-player gameplay and viewport ownership remain unverified until tested in a game.
+
+With MinGW g++ available, this compiles the staged observer into a synthetic-memory host test and runs it without the game:
+
+```powershell
+g++ -std=c++20 -Wall -Wextra -Werror -I "$quad/lifted" tools/game_control/native/test_four_observer.cpp -o "$quad/test-four.exe"
+& "$quad/test-four.exe" "$quad/synthetic-four.jsonl"
+```
+
+The output path must be new. The test checks the default, explicit counts, invalid settings, duplicate identities, absent actors and a binding change during a sample. A successful host test does not prove that native joining, controls or visual composition work.
+
 ## Optional boarding observer
 
 Starting with a freshly verified split observer overlay from the recipe above, prepare a separate boarding overlay:
