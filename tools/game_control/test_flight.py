@@ -50,7 +50,9 @@ class FlightTests(unittest.TestCase):
         p = FlightPolicy()
         foot = sample(0, role="on_foot", vehicle=None, chassis=None, mode=None)
         self.assertIsNone(p.step(foot).command)
-        self.assertEqual(p.step(replace(foot, flip=30, game_s=1, mount_target=123)).command.buttons, ("CIRCLE",))
+        mount = p.step(replace(foot, flip=30, game_s=1, mount_target=123)).command
+        self.assertEqual(mount.buttons, ("SQUARE",))
+        self.assertEqual(mount.line(), "0x8000 60 128 128 128 128")
         self.assertIsNone(p.step(replace(foot, flip=60, game_s=2, mount_target=123)).command)
         self.assertEqual(p.step(sample(3, z=12, mode=1, ground_contact=True)).command.buttons, ("R2",))
         self.assertEqual(p.step(sample(4, z=40, mode=1, ground_contact=False)).command.buttons, ("TRIANGLE",))

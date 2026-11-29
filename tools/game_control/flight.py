@@ -273,12 +273,12 @@ class FlightPolicy:
             return self._stop(f"no confirmed {self.phase} outcome in 30 game seconds")
         if obs.role == "on_foot" and self.vehicle is None:
             if self.phase == "mount":
-                return self._reply("waiting for the pilot seat after CIRCLE")
+                return self._reply("waiting for the pilot seat after SQUARE")
             if obs.mount_target is None:
                 return self._reply("select a reachable aircraft and approach its pilot seat")
             self.target = obs.mount_target
             self._phase("mount", obs)
-            return self._reply("mount selected aircraft", ("CIRCLE",), 60)
+            return self._reply("mount selected aircraft", ("SQUARE",), 60)
         if obs.role is None:
             return self._stop("lost pilot seat observation") if self.vehicle is not None else self._reply("seat unknown")
         if obs.role != "aircraft_pilot" or obs.vehicle is None:
