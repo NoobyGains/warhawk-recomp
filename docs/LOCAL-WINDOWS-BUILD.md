@@ -1,50 +1,54 @@
-# Build and run Warhawk from your own copy (Windows)
+# Build Warhawk from your own copy on Windows
 
-> **For contributors:** the one-script builder named below still lives in the maintainer's working folder; moving it into this repository is an open task (label `area: pc-shell`). Until then, build the toolkit with [`patches/README.md`](../patches/README.md) and ask in [Discussions](https://github.com/NoobyGains/warhawk-recomp/discussions) for the remaining steps.
+Run the commands below from the root of this repository. The builder replays the public candidate-4 patches, translates your own decrypted program, and builds a Windows executable. With the installed game inputs it can also assemble a private play folder.
 
+## Prerequisites
 
-The project does not contain the game. You supply your own Warhawk disc files and the 01.50 update; one script checks them, builds the native game from them on your PC, and makes a play folder. Nothing from your game leaves your PC or goes into git.
-
-## What you need
-
-| You provide | Notes |
+| Input | Required layout |
 |---|---|
-| Your Warhawk disc files | The folder holding `PS3_DISC.SFB` and `PS3_GAME` (the EU disc, BCES00008). Checked by size and SHA-256. |
-| The decrypted 01.50 program, `EBOOT-0150.elf` | 8,640,304 bytes. Made from your own copy's 01.50 update with RPCS3, as RPCS3's documentation describes; the builder checks it by size and SHA-256. Checks and traps: `kb\target-build.md`. |
-| The 01.50 update | the package file (`-UpdatePkg`), or it unpacked (`-UpdateRoot`), or a `dev_hdd0` where it is already installed (`-Hdd0Root`). |
-| `dev_flash` from your PS3 firmware | `-FlashRoot`: the folder with `data\font`. |
-| FFmpeg 9.0 (LGPL, shared build) | `-FfmpegRoot`: `include\` and `bin\` with `avcodec-63.dll`, `avutil-61.dll`, `swresample-7.dll`. |
+| Decrypted 01.50 program | The European BCES00008 update ELF. Expected SHA-256 `f8da164d6a2b5baf9b71f5b8cad3f8d1cec01ec6be182f093cf59babe5d520ab`. |
+| FFmpeg 9 shared development build | Supply its root containing `include/libavcodec/avcodec.h` and `bin/avcodec-63.dll`, `avutil-61.dll` and `swresample-7.dll`. |
+| Disc, installed title and firmware (for `-StagePlay`) | The disc root contains `PS3_DISC.SFB` and `PS3_GAME`. The installed `dev_hdd0/game/BCES00008` must contain the base install and 01.50 update. The firmware `dev_flash` must contain `data/font`. Use local copies from your own installation. |
 
-Tools (the script lists exactly what is missing and where to get it, and never installs anything): clang-cl 23.1.6 with lld-link and llvm-rc, CMake 3.20+, Ninja, Python 3.11+ (with pycryptodome, capstone, construct, tabulate), git, Visual Studio 2022 Build Tools (x64 C++ and a Windows SDK). About 6 GB of free disk space (3.2 GB through the build and package; about 1.7 GB more when the script has to run the game's first-boot install).
+Use 64-bit Windows, PowerShell 7, Git, Python 3.11 or newer, CMake 3.20 or newer, Ninja and the Visual Studio C++ x64 build tools with a Windows SDK. Install LLVM with `clang-cl.exe`, `lld-link.exe` and `llvm-rc.exe` in the same directory. The reference compiler is clang-cl 23.1.6. Candidate-4 uses AVX2 at runtime. The build calls CMake in the x64 Visual Studio environment. It accepts `-VcVarsPath` for a nonstandard installation. [Microsoft CMake environment documentation](https://learn.microsoft.com/en-us/cpp/build/cmake-presets-vs?view=msvc-170)
 
-## Build
+Install the upstream Python dependencies for the interpreter you plan to use. For example, prepare a virtual environment outside the source tree. [Pinned toolkit requirements](https://github.com/sp00nznet/ps3recomp/blob/d81c393ee72db80ef89aa4464b23c466edda44b0/requirements.txt)
 
 ```powershell
-pwsh -File work\team\lead-20261128\pc-shell\builder\build-warhawk.ps1 -WorkRoot D:\warhawk-build `
-  -DiscRoot <disc folder> -ElfPath <EBOOT-0150.elf> -UpdatePkg <update.pkg> `
-  -FlashRoot <dev_flash> -FfmpegRoot <ffmpeg folder> -PythonDeps <folder> -PlanOnly
+python -m venv D:/build-tools/warhawk-venv
+D:/build-tools/warhawk-venv/Scripts/python.exe -m pip install -r https://raw.githubusercontent.com/sp00nznet/ps3recomp/d81c393ee72db80ef89aa4464b23c466edda44b0/requirements.txt
 ```
 
-`-PlanOnly` prints every step and starts nothing. Run the same command without it to build. It stops at the first problem and says what to fix; run it again and finished steps are skipped (`-Force` redoes a step). Use `-Hdd0Root` instead of `-UpdatePkg` if you already have an installed `dev_hdd0`. The play folder ends up in `<WorkRoot>\package`: double-click `play.cmd`.
+## Build and stage
 
-Steps and measured times on this PC (RTX 5090 desktop): check inputs 7 s, replay the patches 7 s, lift the game code 48 s, build 5 min, package 4 s. The tool and input checks refuse a wrong file with a plain message (for example "this file is still encrypted" or "this is the disc's 01.01 program").
+Replace the sample paths with your local inputs. Choose a **new** output directory outside the repository and outside your input folders. Its parent must already exist.
 
-### Patches: `manifest.json` and `manifest.extra.json`
+```powershell
+pwsh -File tools/build_from_source.ps1 -OutputRoot D:/Warhawk/build-01 `
+  -ElfPath D:/owned/EBOOT-0150.elf -FfmpegRoot D:/build-tools/ffmpeg `
+  -PythonPath D:/build-tools/warhawk-venv/Scripts/python.exe `
+  -ClangPath D:/build-tools/LLVM/bin/clang-cl.exe `
+  -StagePlay -DiscRoot D:/owned/BCES00008 `
+  -Hdd0Root D:/owned/dev_hdd0 -FlashRoot D:/owned/dev_flash
+```
 
-`builder\manifest.json` pins the toolkit version and the first 67 patches (the run131 series), each with its SHA-256, and the expected result after them. `builder\manifest.extra.json` adds more patches after those, in order; today it holds the candidate-2 set (the renderer patches, 0090 pads, the 9101 lifter fix, 0092 pad commands: 18 patches). To add a patch, append its path and SHA-256 there; the first run prints the new final tree to pin. Delete the file to build the plain 67-patch series. Proof that it works: on 28 Nov the script rebuilt candidate-2 and got exactly the same source tree, the same lifted code (apart from name comments) and a package that passes the preflight check (`bw2`).
+The default run clones the pinned upstream toolkit. To use an existing local Git clone, add `-BaseToolkitRoot D:/src/ps3recomp`. The builder checks the 15 toolkit patch hashes, final Git tree, host template hashes and project patch 0100. It records stage results in `source-build-manifest.json` and writes logs under `logs/`. The ordered patch manifest lives in this repository. [Candidate manifest](../tools/builder/manifest.json)
 
-### AVX2 (coming)
+For a native build alone, omit `-StagePlay` and the three game-directory arguments. The executable and required FFmpeg DLLs are under `native/bin/`. To check the owner ELF, FFmpeg headers and DLLs, patch replay and host setup before a lift, use `-PrepareOnly` with its own new output directory. `-ConfigureOnly` also regenerates the PPU and SPU sources and configures CMake.
 
-The speed work "0100" (not in the build yet, not run in the game) compiles the SPU code for AVX2. The build then needs no extra step, but the game will show a message and quit on a CPU older than Intel Haswell or AMD Zen. To build for an older CPU, pass `-NoAvx2` to the builder (it sets `-DPORT_SPU_AVX2=OFF` and keeps FMA off); the builder's prerequisite check prints whether this CPU has AVX2 and FMA. This PC (Ryzen 9 9950X3D) is fine.
+Staging copies the local disc tree, installed title and required firmware fonts into `play/` and runs the packaged launcher's preflight. To repeat that check or start the game, run the corresponding command from the play folder.
 
-## The launcher (`play.cmd`)
+```powershell
+pwsh -File launcher/play.ps1 -CheckOnly
+pwsh -File launcher/play.ps1
+```
 
-- Double-click `play.cmd`. It starts the game in its own window, with sound, and the window helper moves it to the screen you chose (drag it once and it remembers).
-- Closing the window quits: the game saves its settings and exits in a few seconds.
-- Network is loopback only: the game thinks a cable is plugged in, every address is on this PC, nothing leaves it, it is never signed in to PSN.
-- **Package version** (what the builder makes): everything is found from the folder `play.cmd` is in, so the folder can be copied anywhere. `play.cmd /check` checks the folder and prints what it found without starting anything. An optional `play.cfg` next to it can override paths and settings. Saves are in `vfs\cwd\gamedata`, the log in `logs\play-last.log`.
-- **Shader cache:** the game's compiled graphics programs are kept in `cache\shader-cache.bin` (`work\play\cache` in the project's own play folder), so the next start does not stall on them. The first start after a new build is slower. The file is safe to delete; it is made again.
-- **`VTX_WILD=0`:** a logging-only diagnostic that halved the frame rate in the level (13.7 to 30.4 fps on 28 Nov) is switched off in `play.cmd`. Leave it at 0 unless you are debugging.
-- **`PS3_WINDOW_DPI=0`:** keeps the old window size on a screen scaled to 150 percent. Remove the line to try the sharper, DPI-aware window.
-- **Backups:** when a new build is put into `work\play\bin`, the old one is kept beside it as `bin.bak-<date>-<build id>` (and `play.cmd.bak-...` for launcher changes). To go back, close the game and copy the files of the backup folder over `bin`.
-- **Two controllers:** see `kb\try-it-yourself.md`. Which pad is player 1 and 2 can be fixed with `PS3_PAD_XINPUT_SLOTS=1,0` in `play.cfg` (build with patch 0090).
+Keep the build output and play folder private. Both contain files made from or copied from your game. Contributions can include the authored patches, scripts, tests and build receipts with machine-local paths removed.
+
+## Test the public patch replay
+
+These tests create a synthetic upstream Git repository in a temporary directory and check the ordinary public manifest against the published patch files.
+
+```powershell
+python -B -m unittest discover -s tools/builder -v
+```
