@@ -64,6 +64,35 @@ Five of 64 distinct Island Outpost Dogfight poses pass the static checks. Run 22
 
 For direct pad work, `pad --manifest <managed-run.json> --slot 0 --button R1 --reports 3` prints a bounded command. Adding `--send` requires the exclusive managed writer and waits for the native input acknowledgment. The duel and flight runners coordinate that ownership. [Pad transport](../tools/game_control/pad.py)
 
+### Review an aircraft boarding attempt
+
+Use the offline verifier with the original native game log, a schema-1 observer capture sampled every flip, and the run owner's attempt receipt. The log's per-flip `[boarding-flip]` markers must match the observer's flip and `monotonic_us` timestamps throughout the attempt. Supply the independently reviewed active-round boundaries. The start is inclusive. If supplied, the end is exclusive. [Verifier and receipt types](../tools/game_control/boarding.py)
+
+```powershell
+python -B -m tools.game_control.boarding $observerJsonl $nativeLog $boardingReceipt --round-start-flip $roundStart --round-end-flip $roundEnd
+```
+
+| Receipt fields | Meaning |
+| --- | --- |
+| `run`, `round`, `slot`, `receipt_port` | Run and round identities, local player slot 0 or 1, and the actual native pad port from the receipt. |
+| `pre_flip`, `through_flip` | First selected pre-action flip and last flip to review. Capture continuously from one flip before `pre_flip` through `through_flip`. |
+| `receipt_log_offset`, `ack_log_offset`, `command` | Publish cursor and acknowledgment byte offsets from the pad writer, plus the exact ordinary one-button command with neutral sticks. The verifier checks the cursor near the chosen pre-action flip and the exact acknowledgment against the port, button and report count. |
+| `expected_button` | Independently declared `SQUARE` or `CIRCLE` for this attempt. The log and command must match the declared button. |
+| `expected_target` | Caller-declared pilot seat with integer `vehicle_id`, `entity_id`, `seat_id` and `model_id`. Supply it to verify `boarded` or `occupied`. |
+| `hold_until_flip` | Optional flip within the captured interval through which the actor must stay in the intended pilot seat. |
+
+The standard vehicle-mount button is Square. An older receipt without `expected_button` can supply its independently recorded button with `--expected-button SQUARE` or `--expected-button CIRCLE`. The flag cannot override a button declared in the receipt. [Original control description](https://blog.playstation.com/2008/08/25/warhawk-operation-fallen-star/)
+
+Keep a separately timestamped precommit from the exclusive pad writer to establish that the target was selected before publication. The verifier compares the declared target IDs with the native seat observations.
+
+The verifier checks continuous observations in the active round and the actor's `life_epoch`. `boarded` requires a fresh game-selected `boarding_target` matching the planned seat, vacancy before the acknowledged input, and two consecutive flips with the same actor mounted in that exact pilot seat. Without a planned seat, the same transition certifies `native_boarded` for the game-selected target. `occupied` records that the actor stayed on foot while another pilot continuously held the planned seat. `stayed_on_foot` records a continuous on-foot observation after an acknowledged input to a proven vacant seat. Approach distance and the reason the actor stayed on foot remain separate checks.
+
+The JSON reports the `admitted_button`. For entry outcomes, it gives `entered_flip`, the second mounted flip as `confirmed_flip`, `confirmed_until` for the continuous seat observation, and `requested_hold_met` when a hold was requested. Exit 0 covers `boarded`, `native_boarded`, or `occupied` with any requested hold met. `stayed_on_foot`, `unknown`, and unmet holds yield exit 2. Unreadable or malformed inputs also exit 2 with a CLI error. A controller acknowledgment establishes input admission. Route traversal and later flight require separate evidence.
+
+For the normal local Hero, the 01.50 static analysis resolves six indirect `AttachPilot` sites. Archived run 227 recorded returns at four. It also recorded three of four indirect returns inside `CanOccupyVehicleSlot`. The fourth follows a conditional model-team check. The archived path is shared with spawn-in-aircraft. An ordinary on-foot boarding proof still needs the same-life selection and seat evidence above. [Boarding acceptance](https://github.com/NoobyGains/warhawk-recomp/issues/21) · [Indirect call targets](https://github.com/NoobyGains/warhawk-recomp/issues/22)
+
+In run 231, P2 walked 22.116 ft in one life to a planned Nemesis in Island Outpost Team Death Match, Island Battle. The aircraft was stationary at its pad before the attempts. The admitted Circle input left P2 on foot through flip 12,360. An acknowledged Square command led to entry in the same planned pilot seat at flip 16,387, confirmation at 16,388 and continuous occupancy through 16,389. All three wheel contacts were fresh on the two final mounted samples. The occupied-seat control remains open because the other local player was at the opposite base.
+
 ## Trace a rendering problem
 
 ```powershell

@@ -25,6 +25,8 @@ The second pass reduced the unique unknown count from 179,256 to 11,170 bytes. O
 
 The residual comprises 4,788 bytes in particle List A, 4,234 in List B, 1,294 in List D, 660 between structures and 194 in instance templates.
 
+A focused archive audit revisited 104 of those bytes in three map packages. Eucadia has 28, Island Outpost 24, and The Badlands 52. Eighty lie between the program and texture tables. The other 24 are in Badlands instance templates. All are zero. The audited relocation and loader references provide no owner, and two placements of the intervening zero region imply different alignment bytes. The 30-path rebuild replay reproduced the previous receipt with all 104 bytes still unresolved.
+
 Use `python -B -m tools.game_control.shader_descriptors local.ngp --all` to discover shader pairs from a local package's program table. Use `python -B -m tools.game_control.particle_program local.ngp --all` to summarize its Particool programs and count unresolved bytes. To inspect a debris box, use `python -B -m tools.game_control.debris_shape local.ngp --descriptor 0x120`, substituting the absolute descriptor offset from your local scene or debris-group walk. [Particle program reader](../tools/game_control/particle_program.py) · [Debris shape reader](../tools/game_control/debris_shape.py)
 
 The localization validator independently rebuilt all 88 original localization paths (87 unique files). From the repository root, create and check a synthetic one-string table. [Localization validator](../tools/check_loc.py)
@@ -38,7 +40,9 @@ python -B tools/check_loc.py sample.loc
 
 In run 209, 907 of 912 native collision distances agreed with the offline geometry to within half a world unit. Across seven of eight shipped maps, the previous static audit raised spawn attachments from 1,472 to 1,531 of 1,546 and supported approaches at both ends from 192 to 338 of 384 ladder pairs.
 
-Run 230 adds a live wall detour in Island Outpost, Main Base. P2 walked 191.92 ft without respawning across 3,943 samples (guest flips 15,107–19,049). The 146.28 ft straight path intersected the original parapet; the recorded path crossed the wall's extended line 1.53 ft beyond its north end. A clear-line-of-sight-only control failed the detour test. The track rises from 3 to 4 of 5 checks (80%). An end-to-end approach and aircraft boarding sequence remains open. [Local atlas and game-control guide](GAME-CONTROL.md)
+Run 230 added a live wall detour in Island Outpost, Main Base. P2 walked 191.92 ft without respawning across 3,943 samples (guest flips 15,107–19,049). The 146.28 ft straight path intersected the original parapet; the recorded path crossed the wall's extended line 1.53 ft beyond its north end. A clear-line-of-sight-only control failed the detour test. That run brought the track from 3 to 4 of 5 checks (80%). [Local atlas and game-control guide](GAME-CONTROL.md)
+
+Run 231 adds an on-foot approach and aircraft boarding on Island Outpost, Island Battle. P2 walked 22.116 ft in one life to the intended stationary Nemesis at its pad. After the Square input was acknowledged, the same player entered its pilot seat at flip 16,387 and stayed there through the proof window at 16,389. All five navigation checklist steps now have witnessed results (100%). The atlas covers seven of eight shipped maps, and two of 147 base map, mode and layout combinations have a five-minute result. The boarding proof covers this route and aircraft. The occupied-seat control remains open. [Boarding verifier and run scope](GAME-CONTROL.md#review-an-aircraft-boarding-attempt)
 
 ### Frame rate
 

@@ -17,7 +17,7 @@
 
 ## Status
 
-The 01.50 Ghidra export contains 22,217 catalogued PowerPC entries with nonempty C output. Three native test runs observed an implementation return at 2,309 of 7,918 indirect call sites whose targets were unresolved in the static index. The local map atlas has collision and navigation data for seven of eight shipped maps. The next split-screen tests use ordinary controller input to check a pistol shot through score credit and a low hover through touchdown and takeoff. Prior runs verified walking and aiming inputs and live aircraft wheel counts. The duel and flight outcomes are still open. [Ghidra guide](docs/GHIDRA.md) · [Game-control guide and local prerequisites](docs/GAME-CONTROL.md)
+The 01.50 Ghidra export contains 22,217 catalogued PowerPC entries with nonempty C output. Three native test runs observed an implementation return at 2,309 of 7,918 indirect call sites whose targets were unresolved in the static index. The local map atlas has collision and navigation data for seven of eight shipped maps. In run 231 a scripted player walked to a parked Nemesis and took its pilot seat. The next split-screen tests use ordinary controller input to check a pistol shot through score credit and a low hover through touchdown and takeoff. Prior runs verified aiming inputs and live aircraft wheel counts. The duel and flight outcomes are still open. [Ghidra guide](docs/GHIDRA.md) · [Game-control guide and local prerequisites](docs/GAME-CONTROL.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/progress-dark.svg">
@@ -26,7 +26,7 @@ The 01.50 Ghidra export contains 22,217 catalogued PowerPC entries with nonempty
 
 ### Side tracks
 
-Each side track has its own goal and checklist, outside the offline playability score. A dashed segment denotes a built step pending a qualifying in-game check. [Side-track results and tracking links](docs/SIDE-TRACKS.md)
+Each side track has its own goal and checklist, outside the offline playability score. The navigation card's 100% covers five demonstrated checks. The occupied-seat control remains open. A dashed segment denotes a built step pending a qualifying in-game check. [Side-track results and tracking links](docs/SIDE-TRACKS.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/tracks-dark.svg">
@@ -43,7 +43,7 @@ _Goal: every byte of every game file decoded and rebuilt byte for byte_
 
 - Share of unique shipped assets by size. The solid segment counts 942,046,009 of 1,392,015,317 bytes in whole files that rebuild exactly from typed fields and validated structural padding with zero unknown bytes. The lighter segment shows separately checked standard audio, video and images. Across 29 unique NGP packages, typed fields cover 98.0438% and typed fields plus validated padding cover 99.9957%. The latest scan reduced unknown bytes from 179,256 to 11,170 and added five strict files.
 
-#### Collision and navigation — 80%
+#### Collision and navigation — 100%
 
 _Goal: the scripted player finds its way around every map, up ladders and to the aircraft_
 
@@ -53,7 +53,7 @@ _Goal: the scripted player finds its way around every map, up ladders and to the
 | ✅ | Checked against the game's own collision query | run 209: 907 of 912 free distances within half a unit |
 | ✅ | Ladders and drops in the walkable grid | ladders read from the game's ladder volumes (40 of 40 on Island Outpost); fall limits from the landing code |
 | ✅ | The scripted player routes around walls in a run | run 230 P2: walked 191.92 ft around a parapet blocking the 146.28 ft direct path |
-| ⬜ | The scripted player walks to an aircraft and boards it | an end-to-end scripted approach and boarding sequence remains open |
+| ✅ | The scripted player walks to an aircraft and boards it | run 231: one life, 22.12-ft approach to the planned Nemesis and verified pilot-seat entry |
 
 #### Frame rate above 30 — 58%
 
@@ -90,6 +90,7 @@ _Goal: mouse look, key bindings, field of view, ultrawide and upscaling working 
 <!-- CHANGES:START -->
 _Last updated 29 Nov 2026._
 
+- **29 Nov 2026** · A scripted player walked 22.12 feet from an on-foot spawn to a planned Nemesis and entered its pilot seat with Square in run 231. This completes the navigation checklist's boarding step for the tested Island Outpost route. [Run evidence and verifier](docs/GAME-CONTROL.md#review-an-aircraft-boarding-attempt)
 - **29 Nov 2026** · Five level-format packages now rebuild with zero unknown bytes, including the Destroyed Capitol and Archipelago map packages. They add 85,893,836 strict bytes, bringing the unique shipped-asset score to 67.6750%. Across the 29 unique NGP packages, the second pass reduced unresolved bytes from 179,256 to 11,170. [Results and local reader commands](docs/SIDE-TRACKS.md)
 - **29 Nov 2026** · Side-track checks advanced. A scripted player walked around a parapet, the native menu followed both tested frame caps, and the Training field-of-view override matched the expected world projection. A new scan resolved 74,060 previously unknown bytes across 29 unique NGP packages. [Results and tracking](docs/SIDE-TRACKS.md)
 - **29 Nov 2026** · Soft clouds replaced the flat cloud slabs in two tests on the blue base's helipad. The change corrected how tiles were copied into the cloud image. Run 221 still shows hard-edged dark shapes in both split-screen flight views. Sky tint and bright ground markings are also open.
