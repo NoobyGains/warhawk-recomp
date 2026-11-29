@@ -26,6 +26,11 @@
 
 **3/4-player split-screen (rung 4, static read by decode-rtt):** the game is ready (2x2 grid for 3-4 players; P3/P4 join with START). Missing on our side: the harness driving pads 3/4, a four-view checker, and an emulator 3/4-player reference, which needs the screen (the owner's call). Details: decode-rtt STATE-FOR-RESUME.md and LOG.md.
 
+**Corrections to lane state files (read before acting on them):**
+- integration/STATE-FOR-RESUME.md says "LOS READY was never posted". It WAS posted at 00:21, at the top of integration/FROM-HARNESS.md (harness v6 live, suite clean; the lead checked that the gate is wired via action_route.py). The LOS hunt is the next run.
+- Run 213 (V1 on M1c): the float check covered boot, menus and an unfinished level load, not gameplay. perf read the dump: the stall was the game's own job-wait fallback (sys_timer_sleep of 100,000 s), tripped by the slow check build; every job list had finished and nothing points at M1 itself. So M1 is not blamed, but not cleared for loading either: the first M1 pair must show a level load, run with hang-watch on. Fix 0142 removes that 28-hour sleep.
+- Run 216 confirmed that 0133 alone fixes the blue-helipad slabs (clouds soft with 0134 off as well). The renderer will correct its 0133 note: the 0x00CA2E80 fill is video (local) memory, not main.
+
 **Owner actions waiting:** the keyboard/mouse hand test (`work/team/lead-20261128/pc-shell/OWNER-TEST-KBM.md`, about 10 minutes, on candidate-8b with play-pc.cmd), the two-pad test, and the admin script from earlier.
 
 **README:** live at https://github.com/NoobyGains/warhawk-recomp. It now has a "Side tracks" card next to the main bar (which stays at 49%, the road to a playable game). Never mention the Resistance port there (owner's request).
