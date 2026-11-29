@@ -1,5 +1,35 @@
 # Warhawk port handoff
 
+## Night of 28-29 November 2026, closed at about 00:50 (owner went to bed)
+
+**State:** the hold file `work/team/NO-GAME-RUNS.hold` is SET: remove it to allow runs. The heartbeat cron is stopped, and every lane was told to write its STATE-FOR-RESUME.md and stop. **Resume from:** `work/team/lead-20261128/integration/LEAD-INBOX.md`. The entry "THE RUN QUEUE" is the single ordered queue; later entries add items 5b, 11-13 and candidate-10. Read `work/team/lead-20261128/LOG.md` (every step, clock-stamped), `COMMON.md` (rules: quiet windows, [TIMED]/[UNTIMED] run labels, one build-token line per holder) and each lane's STATE-FOR-RESUME.md.
+
+**Owner launcher:** `work/play/bin` = **candidate-6 C0C1E24D**: the flash-frame fix 0132 plus the freeze fix 0120. It passed its self-test; the previous build is kept in `bin.bak-20261128-115CF8C9`.
+
+**Builds (D:/tmp/integration-20261128/cand/):**
+- rel7 236FB4B5: candidate-6 + 0133 (cloud target deswizzle) + 9230 (NAVPROBE). Passed run 209.
+- rel8b BF5D1405: tree f175172d; the current base. It adds 0140/0141 (frame-rate option + clock fix), 0150/0151/0152 (keys, mouse look, FOV) and 9250 (two-pointer peek), all OFF by default. It passed run 212 (all-unset split, same as run 194) and run 214 (PS3_KBM=1 boot).
+- rel9 0C83F746: tree bb25c96d = 8b + 0134 (depth live copy) + 9209 (RTINIT address log). In run 215 the sky slabs on the blue helipad were GONE (compare run-215-t290 with run-203-t290). Run 216 (0134 off) was closing at shutdown: read its result.
+- **Next build, candidate-10** = candidate-9 + 0142 (the 28-hour job-wait sleep fix) + 0160 (the menu-path commerce import; needs the lifted ppu_hle_nids.cpp regenerated). Its first run is a normal split route. Pass lines are in LEAD-INBOX. Then it goes to the launcher.
+
+**Proven tonight:**
+- Flash frames fixed in both shader modes (runs 203/204/208). Issue #3 is closed. The fix costs no fps (210 vs 211: 36.03 vs 36.00).
+- Decoded collision matches the game's own collision query: 907/912 (run 209).
+- The 30 fps cap is the game's own limiter. Uncapped Training runs at about 36 fps and is CPU-bound (the main thread waits on SPU jobs).
+- Data pass: about 81.5% of the game's 1.39 GB at 100% (61.5% strict + 20% standard media). The level files are at 99.85% (about 0.4 MB unknown).
+
+**Next, in order (LEAD-INBOX):**
+1. The LOS hunt on 8b (the harness posted LOS READY; v6 is live and v7 waits in harness/wip/v7). A kill ticks a rung-3 check.
+2. The quiet window: the M1 speed pairs, perf's F runs, C0.
+3. Candidate-10.
+4. The tdm10 split flight run, tdm2, then Eucadia (rung-4 calibration first).
+
+**3/4-player split-screen (rung 4, static read by decode-rtt):** the game is ready (2x2 grid for 3-4 players; P3/P4 join with START). Missing on our side: the harness driving pads 3/4, a four-view checker, and an emulator 3/4-player reference, which needs the screen (the owner's call). Details: decode-rtt STATE-FOR-RESUME.md and LOG.md.
+
+**Owner actions waiting:** the keyboard/mouse hand test (`work/team/lead-20261128/pc-shell/OWNER-TEST-KBM.md`, about 10 minutes, on candidate-8b with play-pc.cmd), the two-pad test, and the admin script from earlier.
+
+**README:** live at https://github.com/NoobyGains/warhawk-recomp. It now has a "Side tracks" card next to the main bar (which stays at 49%, the road to a playable game). Never mention the Resistance port there (owner's request).
+
 ## Update 28 November 2026, 18:45 (session resumed after the restart)
 
 The hold is lifted. The owner launcher is now **candidate-4 final 115CF8C9** (backup of candidate-2 in `work/play/bin.bak-20261128-82A6E00A`). Runs since the resume: 196 learning run (menus mapped), 197 solo locate run (player position words found; sky slabs and a flash captured), 198 control soak (running). Next: 199 = the Death Match kill hunt. Lanes: integration, harness, renderer. The repository is published on GitHub (NoobyGains/warhawk-recomp) without game material. Live log: `work/team/lead-20261128/LOG.md`.
