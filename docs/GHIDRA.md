@@ -38,6 +38,13 @@ python -B -m tools.game_control knowledge neighbors function:0x0017BB88 --relati
 
 The state-transition review traced 16 of the 7,918 indirect sites that lacked a target in the baseline. It found returned implementations for 11 of those sites in runs 225–227. A separate observer in run 227 recorded a Triangle acknowledgement and a hover-to-flight transition for the same aircraft. The indirect trace rows provide build and call-site provenance. The actor and controller records provide the identity and frame interval. During landing, the transition guard uses horizontal speed and a down-cast from a vehicle anchor. Proof of settled contact comes from the wheel and hull measurements. These observations cover distinct stages of the behavior.
 
+The prepared local knowledge graph also traces two archive completion calls. When `WorldLoader::BeginChunkLoad` supplies the callback, both the empty-path branch and the queued archive worker call `WorldLoader::OnChunkLoadComplete`. The static edges carry that producer scope because other producers can supply different callbacks. Runs 225–227 each retained one returned-target record for each site. The traces identify the returned function. They do not identify the package loaded by an individual call.
+
+```powershell
+python -B -m tools.game_control knowledge neighbors unresolved-call:0x003FA080:0x003FA1C8 --relation indirect_conditional_exact --direction out
+python -B -m tools.game_control knowledge neighbors unresolved-call:0x003FA5E0:0x003FA878 --relation indirect_conditional_exact --direction out
+```
+
 On the prepared machine the annotated 01.50 project is at `work/re/ghidra-projects/20261129/warhawk0150.gpr`. Open the program `EBOOT-0150.elf` and use **Window → Bookmarks**. Its 884 project bookmarks comprise 218 behavior links, 399 script native registrations, 45 interpreter cases and 222 reviewed function roles. They span 785 bookmarked instruction addresses in 739 function entries. The presence of a registered command describes an available operation. The number of statically reachable uses describes the analyzed scripts.
 
 ## Recreate the bookmarks
