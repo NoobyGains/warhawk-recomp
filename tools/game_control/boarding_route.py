@@ -231,6 +231,47 @@ class WalkProposal:
     corridor_clear: bool | None = None
 
 
+@dataclass(frozen=True)
+class ApproachPreflight:
+    map_id: str
+    status: str
+    direct_clear: bool | None
+    waypoints: tuple[XYZ, ...] = ()
+    blocked_leg: int | None = None
+
+
+def preflight_approach(world, start: XYZ, goal: XYZ, *, max_expand=8_000) -> ApproachPreflight:
+    """Check a bounded walk-only graph route and its exact endpoint connections.
+
+    `direct_clear` is an independent diagnostic for the endpoint chord. Route
+    clearance is sampled static evidence. Use `propose_walk` on the live pose
+    before each forward pulse to recheck the actual heading and fresh position.
+    """
+    if type(max_expand) is not int or not 1 <= max_expand <= 25_000:
+        raise ValueError('approach preflight accepts 1–25,000 graph expansions')
+    start, goal = _point(start), _point(goal)
+    if start is None or goal is None or not world.has_collision:
+        return ApproachPreflight(world.map_id, 'unavailable', None)
+    direct = sampled_static_walk(world, start, goal)
+    route = world.route(start, goal, max_expand=max_expand)
+    if route is None or not route.waypoints or route.map_id != world.map_id:
+        return ApproachPreflight(world.map_id, 'route_unresolved', direct)
+    if any(leg.mode != 'walk' for leg in route.legs):
+        return ApproachPreflight(world.map_id, 'non_walk_route', direct)
+    points = []
+    for point in (start, *route.waypoints, goal):
+        if not points or dist(point, points[-1]) > .01:
+            points.append(point)
+    if not 2 <= len(points) <= 17:
+        return ApproachPreflight(world.map_id, 'route_unresolved', direct)
+    for index, (a, b) in enumerate(zip(points, points[1:])):
+        state = sampled_static_walk(world, a, b)
+        if state is not True:
+            return ApproachPreflight(world.map_id, 'blocked_walk' if state is False else 'unavailable',
+                                     direct, blocked_leg=index)
+    return ApproachPreflight(world.map_id, 'clear_walk', direct, tuple(points))
+
+
 def propose_walk(world, actor: WalkingActor, waypoint: XYZ, *, tolerance_ft=3.5, facing_deg=None,
                  right_deg_per_report=None, ft_per_report=0.48, yaw_offset_deg=90.0) -> WalkProposal:
     """Select one ordinary pulse from a fresh observed pose and a route waypoint."""
